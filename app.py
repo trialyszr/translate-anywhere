@@ -271,8 +271,9 @@ class App:
                 blocks = screenshot_blocks(selection.image, request.settings.ocr_language)
                 if request is not self.active:
                     return
-                translations = translate_blocks((block.text for block in blocks), request.settings)
-                if request is not self.active:
+                translations = translate_blocks((block.text for block in blocks), request.settings,
+                                                still_active=lambda: request is self.active)
+                if translations is None or request is not self.active:
                     return
                 image = compose_translation(selection.image, blocks, translations)
             except (CaptureError, TranslationError) as error:
