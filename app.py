@@ -288,7 +288,7 @@ class App:
     def lookup(self, request, text, settings):
         try:
             annotate_pos = request is not None and request.mode in {"hover", "selection"}
-            answer = translate(text, settings, annotate_pos=annotate_pos)
+            answer = translate(text, settings, annotate_pos=annotate_pos, use_cache=request is not None)
             error = ""
         except TranslationError as failure:
             error, answer = str(failure), ""

@@ -1,14 +1,15 @@
 """Settings and the OpenAI-compatible translation transport."""
 
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import asdict, dataclass, fields
+from hashlib import sha256
 from http.client import IncompleteRead
 import json
 import os
 from pathlib import Path
 from queue import SimpleQueue
 import textwrap
-from threading import Thread
+from threading import Lock, Thread
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -18,11 +19,16 @@ from windows import decrypt_key, encrypt_key
 
 SETTINGS_PATH = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Translater" / "settings.json"
 TEXT_LIMIT = 5000
+TRANSLATION_CACHE_ENTRIES = 512
+TRANSLATION_CACHE_MAX_CHARS = 20_000
 SCREENSHOT_BATCH_CHARS = 850
 SCREENSHOT_BATCH_BLOCKS = 16
 SCREENSHOT_PARALLEL_BATCHES = 2
 SCREENSHOT_API_TIMEOUT = 40
 SCREENSHOT_SPLIT_LIMIT = 3
+
+translation_cache = OrderedDict()
+translation_cache_lock = Lock()
 
 
 class TranslationError(Exception):
@@ -147,7 +153,7 @@ class RejectRedirects(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def translate(text, settings, *, annotate_pos=False):
+def translate(text, settings, *, annotate_pos=False, use_cache=True):
     if not settings.api_url or not settings.model:
         raise TranslationError("请先在设置中填写 API 地址和模型，保存后再试。")
     if not 0 < len(text.strip()) <= TEXT_LIMIT:
@@ -173,6 +179,8 @@ def translate(text, settings, *, annotate_pos=False):
             "For a single word, give the common translation. "
             "For longer text, preserve paragraphs. Return only the translation."
         )
+    if use_cache:
+        return cached_completion(text, settings, instructions)
     return chat_completion(text, settings, instructions)
 
 
@@ -213,9 +221,8 @@ def translate_screenshot_batches(batches, settings, instructions, still_active):
         try:
             result = {}
             if still_active():
-                response = chat_completion(json.dumps(batch, ensure_ascii=False), settings, instructions,
-                                           timeout=SCREENSHOT_API_TIMEOUT)
-                result = parse_block_translations(response, batch)
+                result = cached_completion(json.dumps(batch, ensure_ascii=False), settings, instructions,
+                                           batch=batch)
         except Exception as error:
             finished.put((batch, splits, {}, error))
         else:
@@ -288,10 +295,36 @@ def unique_keys(pairs):
     return result
 
 
+def api_key(settings):
+    return (settings.api_key or os.environ.get("TRANSLATE_ANYWHERE_API_KEY")
+            or os.environ.get("TRANSLATER_API_KEY", ""))
+
+
+def cached_completion(text, settings, instructions, *, batch=None):
+    credential = sha256(api_key(settings).encode("utf-8")).digest()
+    key = (completion_url(settings.api_url), settings.model, credential, instructions, text)
+    with translation_cache_lock:
+        if key in translation_cache:
+            translation_cache.move_to_end(key)
+            return translation_cache[key]
+
+    if batch is None:
+        response = answer = chat_completion(text, settings, instructions)
+    else:
+        response = chat_completion(text, settings, instructions, timeout=SCREENSHOT_API_TIMEOUT)
+        answer = parse_block_translations(response, batch)
+    if len(text) + len(response) <= TRANSLATION_CACHE_MAX_CHARS:
+        with translation_cache_lock:
+            translation_cache[key] = answer
+            translation_cache.move_to_end(key)
+            if len(translation_cache) > TRANSLATION_CACHE_ENTRIES:
+                translation_cache.popitem(last=False)
+    return answer
+
+
 def chat_completion(text, settings, instructions, *, timeout=12):
     url = completion_url(settings.api_url)
-    key = (settings.api_key or os.environ.get("TRANSLATE_ANYWHERE_API_KEY")
-           or os.environ.get("TRANSLATER_API_KEY", ""))
+    key = api_key(settings)
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if key:
         headers["Authorization"] = f"Bearer {key}"
