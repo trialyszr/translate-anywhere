@@ -1,0 +1,163 @@
+"""Temporarily copy a selection while preserving existing Windows clipboard data."""
+
+from contextlib import contextmanager
+import ctypes as C
+from ctypes import wintypes as W
+from time import monotonic, sleep
+
+import windows
+
+_ole32 = C.WinDLL("ole32")
+_gdi32 = C.WinDLL("gdi32")
+_declare = windows.declare
+_open = _declare(windows.user32, "OpenClipboard", W.BOOL, W.HWND)
+_close = _declare(windows.user32, "CloseClipboard", W.BOOL)
+_empty = _declare(windows.user32, "EmptyClipboard", W.BOOL)
+_owner = _declare(windows.user32, "GetClipboardOwner", W.HWND)
+_sequence = _declare(windows.user32, "GetClipboardSequenceNumber", W.DWORD)
+_enum = _declare(windows.user32, "EnumClipboardFormats", W.UINT, W.UINT)
+_get = _declare(windows.user32, "GetClipboardData", W.HANDLE, W.UINT)
+_set = _declare(windows.user32, "SetClipboardData", W.HANDLE, W.UINT, W.HANDLE)
+_duplicate = _declare(_ole32, "OleDuplicateData", W.HANDLE, W.HANDLE, W.WORD, W.UINT)
+_size = _declare(windows.kernel32, "GlobalSize", C.c_size_t, W.HANDLE)
+_lock = _declare(windows.kernel32, "GlobalLock", C.c_void_p, W.HANDLE)
+_unlock = _declare(windows.kernel32, "GlobalUnlock", W.BOOL, W.HANDLE)
+_free = _declare(windows.kernel32, "GlobalFree", W.HANDLE, W.HANDLE)
+_delete_gdi = _declare(_gdi32, "DeleteObject", W.BOOL, W.HANDLE)
+_copy_metafile = _declare(_gdi32, "CopyEnhMetaFileW", W.HANDLE, W.HANDLE, W.LPCWSTR)
+_delete_metafile = _declare(_gdi32, "DeleteEnhMetaFile", W.BOOL, W.HANDLE)
+
+UNICODE_TEXT = 13
+GDI_FORMATS = {2: 2, 9: 9, 0x82: 2}  # CF_BITMAP, CF_PALETTE, CF_DSPBITMAP
+ENHANCED_METAFILES = {14, 0x8E}
+UNSUPPORTED_FORMATS = {3, 15, 0x80, 0x83}  # Metafile, file drop, owner display, display metafile
+BACKUP_LIMIT = 32 * 1024 * 1024
+MODIFIERS_OR_BUTTONS = (0x01, 0x02, 0x04, 0x10, 0x11, 0x12, 0x5B, 0x5C, ord("C"))
+
+
+class ClipboardError(Exception):
+    pass
+
+
+@contextmanager
+def opened_clipboard(hwnd, timeout=0.10):
+    deadline = monotonic() + timeout
+    while not _open(hwnd):
+        if monotonic() >= deadline:
+            yield False
+            return
+        sleep(0.01)
+    try:
+        yield True
+    finally:
+        _close()
+
+
+def duplicate_formats(formats):
+    total = 0
+    kind = 0
+    while True:
+        C.set_last_error(0)
+        kind = _enum(kind)
+        if not kind:
+            return C.get_last_error() == 0
+        if kind in UNSUPPORTED_FORMATS or 0x200 <= kind <= 0x3FF:
+            return False
+        handle = _get(kind)
+        if not handle:
+            return False
+        if kind in ENHANCED_METAFILES:
+            copy = _copy_metafile(handle, None)
+        elif kind in GDI_FORMATS:
+            copy = _duplicate(handle, GDI_FORMATS[kind], 2)
+        else:
+            size = _size(handle)
+            total += size
+            if not size or total > BACKUP_LIMIT:
+                return False
+            copy = _duplicate(handle, kind, 2)
+        if not copy:
+            return False
+        formats[kind] = copy
+
+
+def free_formats(formats):
+    for kind, handle in formats.items():
+        if kind in ENHANCED_METAFILES:
+            _delete_metafile(handle)
+        elif kind in GDI_FORMATS:
+            _delete_gdi(handle)
+        else:
+            _free(handle)
+
+
+def unicode_text(limit):
+    handle = _get(UNICODE_TEXT)
+    if not handle:
+        return ""
+    pointer = _lock(handle)
+    if not pointer:
+        return ""
+    try:
+        size = min(_size(handle), (limit * 2 + 2) * 2)
+        value = C.string_at(pointer, size - size % 2).decode("utf-16-le", errors="replace")
+        return value.partition("\0")[0].strip()
+    finally:
+        _unlock(handle)
+
+
+def restore_formats(formats):
+    if not _empty():
+        raise ClipboardError("未能恢复原剪贴板，请检查剪贴板内容。")
+    for kind, handle in tuple(formats.items()):
+        if _set(kind, handle):
+            del formats[kind]
+    if formats:
+        raise ClipboardError("剪贴板中有部分内容未能恢复。")
+
+
+def copy_selection(window, clipboard_window, still_active, limit):
+    def can_copy():
+        return (still_active() and windows.foreground_window() == window
+                and not any(windows.key_down(key) for key in MODIFIERS_OR_BUTTONS))
+
+    if not can_copy():
+        return ""
+    source_process = windows.window_process(window)
+    if not source_process:
+        return ""
+    formats = {}
+    try:
+        with opened_clipboard(clipboard_window) as opened:
+            if not opened or not duplicate_formats(formats):
+                return ""
+            before, old_owner = _sequence(), _owner()
+        if not can_copy() or _sequence() != before or not windows.send_copy():
+            return ""
+
+        deadline = monotonic() + 0.65
+        while monotonic() < deadline:
+            if _sequence() == before and _owner() == old_owner:
+                sleep(0.02)
+                continue
+            with opened_clipboard(clipboard_window, timeout=0) as opened:
+                if opened:
+                    owner = _owner()
+                    if _sequence() != before or owner != old_owner:
+                        # A clipboard manager or another app can win the race.
+                        owner_process = windows.window_process(owner) if owner else 0
+                        if not owner_process:
+                            return ""
+                        if owner_process != source_process:
+                            source_image = windows.process_image(source_process)
+                            if not source_image or windows.process_image(owner_process) != source_image:
+                                return ""
+                        try:
+                            text = unicode_text(limit)
+                        finally:
+                            restore_formats(formats)
+                        return text if still_active() and windows.foreground_window() == window else ""
+            sleep(0.02)
+        return ""
+    finally:
+        free_formats(formats)

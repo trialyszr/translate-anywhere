@@ -1,0 +1,6 @@
+uiautomation>=2.0.29,<3
+Pillow>=11,<14
+pystray>=0.19.5,<0.20
+winrt-Windows.Media.Ocr>=4!10.0.28000.2957,<5!0
+winrt-Windows.Globalization>=4!10.0.28000.2957,<5!0
+winrt-Windows.Graphics.Imaging>=4!10.0.28000.2957,<5!0
