@@ -5,6 +5,8 @@ import threading
 from PIL import Image, ImageDraw
 from pystray import Icon, Menu, MenuItem
 
+from windows import APP_NAME
+
 
 def tray_image():
     image = Image.new("RGBA", (64, 64))
@@ -32,7 +34,7 @@ class Tray:
         self.post = post
         self.settings = settings
         self.stopping = threading.Event()
-        self.icon = TrayIcon("Translater", tray_image(), "随译", Menu(
+        self.icon = TrayIcon("Translater", tray_image(), APP_NAME, Menu(
             MenuItem("打开设置", lambda _icon, _item: post(("tray_settings",)), default=True),
             Menu.SEPARATOR,
             MenuItem("取词", lambda _icon, _item: post(("tray_toggle", "hover_enabled")),
@@ -41,7 +43,7 @@ class Tray:
                      checked=lambda _item: self.settings.selection),
             MenuItem("截图翻译", lambda _icon, _item: post(("screenshot",))),
             Menu.SEPARATOR,
-            MenuItem("退出随译", lambda _icon, _item: post(("tray_exit",))),
+            MenuItem(f"退出 {APP_NAME}", lambda _icon, _item: post(("tray_exit",))),
         ))
         self.thread = threading.Thread(target=self.run, daemon=True)
         self.thread.start()

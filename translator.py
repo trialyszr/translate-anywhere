@@ -8,6 +8,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from shortcuts import DEFAULT_SHORTCUTS, Shortcut, hover_modifiers
 from windows import decrypt_key, encrypt_key
 
 SETTINGS_PATH = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Translater" / "settings.json"
@@ -29,12 +30,39 @@ class Settings:
     ocr: bool = True
     ocr_language: str = ""
     hover_enabled: bool = True
+    screenshot_hotkey: str = DEFAULT_SHORTCUTS["screenshot_hotkey"]
+    clipboard_hotkey: str = DEFAULT_SHORTCUTS["clipboard_hotkey"]
+    hover_modifier: str = DEFAULT_SHORTCUTS["hover_modifier"]
+    dismiss_hotkey: str = DEFAULT_SHORTCUTS["dismiss_hotkey"]
+
+    def global_shortcuts(self):
+        return {
+            "clipboard": self.parse_shortcut(self.clipboard_hotkey, "剪贴板翻译", global_key=True),
+            "screenshot": self.parse_shortcut(self.screenshot_hotkey, "截图翻译", global_key=True),
+        }
+
+    def dismissal(self):
+        return self.parse_shortcut(self.dismiss_hotkey, "取消 / 收起")
+
+    @staticmethod
+    def parse_shortcut(value, label, *, global_key=False):
+        try:
+            return Shortcut.parse(value, global_key=global_key)
+        except ValueError as error:
+            raise ValueError(f"{label}快捷键：{error}") from None
 
     def validate(self):
         if not self.target.strip():
             raise ValueError("请填写目标语言。")
         if self.hover not in {"alt", "always"}:
             raise ValueError("鼠标取词设置无效。")
+        shortcuts = self.global_shortcuts()
+        if len({*shortcuts.values(), self.dismissal()}) != 3:
+            raise ValueError("截图、剪贴板和取消 / 收起快捷键不能重复。")
+        try:
+            hover_modifiers(self.hover_modifier)
+        except ValueError as error:
+            raise ValueError(f"悬停取词按键：{error}") from None
         if self.api_url or self.model:
             completion_url(self.api_url)
             if not self.model:
@@ -105,7 +133,8 @@ def translate(text, settings, *, annotate_pos=False):
     if not 0 < len(text.strip()) <= TEXT_LIMIT:
         raise TranslationError(f"请提供 1–{TEXT_LIMIT} 字的原文。")
 
-    key = settings.api_key or os.environ.get("TRANSLATER_API_KEY", "")
+    key = (settings.api_key or os.environ.get("TRANSLATE_ANYWHERE_API_KEY")
+           or os.environ.get("TRANSLATER_API_KEY", ""))
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if key:
         headers["Authorization"] = f"Bearer {key}"

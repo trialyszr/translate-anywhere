@@ -1,23 +1,25 @@
 """Windows coordinates, global hotkey, and per-user secret storage."""
 
 import base64
+from concurrent.futures import Future, TimeoutError
 import ctypes as C
 from ctypes import wintypes as W
+import queue
 import threading
+
+from shortcuts import DEFAULT_SHORTCUTS, MODIFIERS, Shortcut
 
 user32 = C.WinDLL("user32", use_last_error=True)
 gdi32 = C.WinDLL("gdi32", use_last_error=True)
 crypt32 = C.WinDLL("crypt32", use_last_error=True)
 kernel32 = C.WinDLL("kernel32", use_last_error=True)
+APP_NAME = "Translate Anywhere"
 GA_ROOT = 2
 WM_HOTKEY = 0x0312
-HOTKEY_ID = 1
-SCREENSHOT_HOTKEY_ID = 2
+WM_REBIND_HOTKEYS = 0x8001
+HOTKEY_ID = Shortcut.parse(DEFAULT_SHORTCUTS["clipboard_hotkey"]).registration_id
+SCREENSHOT_HOTKEY_ID = Shortcut.parse(DEFAULT_SHORTCUTS["screenshot_hotkey"]).registration_id
 VK_LEFT, VK_ALT, VK_ESCAPE = 0x01, 0x12, 0x1B
-HOTKEYS = {
-    HOTKEY_ID: ("clipboard", 0x0002 | 0x0004, ord("Y")),  # Ctrl + Shift + Y
-    SCREENSHOT_HOTKEY_ID: ("screenshot", 0x0002 | 0x0001, ord("D")),  # Ctrl + Alt + D
-}
 
 
 class MonitorInfo(C.Structure):
@@ -66,6 +68,12 @@ _window_dpi = (declare(user32, "GetDpiForWindow", W.UINT, W.HWND)
                if hasattr(user32, "GetDpiForWindow") else None)
 set_position = declare(user32, "SetWindowPos", W.BOOL, W.HWND, W.HWND, C.c_int, C.c_int,
                        C.c_int, C.c_int, W.UINT)
+_window_rect = declare(user32, "GetWindowRect", W.BOOL, W.HWND, C.POINTER(W.RECT))
+_create_window = declare(user32, "CreateWindowExW", W.HWND, W.DWORD, W.LPCWSTR, W.LPCWSTR, W.DWORD,
+                         C.c_int, C.c_int, C.c_int, C.c_int, W.HWND, W.HMENU, W.HINSTANCE, C.c_void_p)
+destroy_window = declare(user32, "DestroyWindow", W.BOOL, W.HWND)
+_set_window_pointer = declare(user32, "SetWindowLongPtrW" if C.sizeof(C.c_void_p) == 8 else "SetWindowLongW",
+                              C.c_ssize_t, W.HWND, C.c_int, C.c_ssize_t)
 _set_window_region = declare(user32, "SetWindowRgn", C.c_int, W.HWND, W.HANDLE, W.BOOL)
 _rounded_region = declare(gdi32, "CreateRoundRectRgn", W.HANDLE,
                           C.c_int, C.c_int, C.c_int, C.c_int, C.c_int, C.c_int)
@@ -112,6 +120,10 @@ def cursor():
 
 def key_down(code):
     return bool(key_state(code) & 0x8000)
+
+
+def modifiers_down():
+    return sum(flag for flag, keys in MODIFIERS.values() if any(key_down(key) for key in keys))
 
 
 def window_process(hwnd):
@@ -209,6 +221,37 @@ def virtual_screen_origin():
     return _system_metric(76), _system_metric(77)  # SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN
 
 
+def settings_window_owner(hwnd):
+    # A hidden owner keeps the standard caption window out of the taskbar.
+    owner = _create_window(0x80, "Static", "", 0x80000000, 0, 0, 0, 0, None, None, None, None)
+    if not owner:
+        raise C.WinError(C.get_last_error())
+    C.set_last_error(0)
+    _set_window_pointer(hwnd, -8, owner)  # GWLP_HWNDPARENT sets the owner of a top-level window.
+    error = C.get_last_error()
+    if error:
+        destroy_window(owner)
+        raise C.WinError(error)
+    _set_style(hwnd, -16, _get_style(hwnd, -16) & ~0x30000)  # Remove minimize and maximize buttons.
+    set_position(hwnd, None, 0, 0, 0, 0, 0x0037)  # Refresh the caption without moving or activating.
+    return owner
+
+
+def center_window(hwnd, point):
+    left, top, right, bottom = monitor_rect(point)
+    rect = W.RECT()
+    for _ in range(2):
+        if not _window_rect(hwnd, C.byref(rect)):
+            return False
+        x = left + max(0, right - left - (rect.right - rect.left)) // 2
+        y = top + max(0, bottom - top - (rect.bottom - rect.top)) // 2
+        if (x, y) == (rect.left, rect.top):
+            return True
+        if not set_position(hwnd, None, x, y, 0, 0, 0x0015):  # Keep size, stacking order and focus.
+            return False
+    return True
+
+
 def nonactivating_popup(hwnd):
     _set_style(hwnd, -20, _get_style(hwnd, -20) | 0x08000080)  # NOACTIVATE | TOOLWINDOW
 
@@ -250,34 +293,82 @@ class AppInstance:
 
 
 class GlobalHotkeys:
-    def __init__(self, callback, report_status):
+    def __init__(self, callback):
         self.thread_id = None
-        self.thread = threading.Thread(target=self.listen, args=(callback, report_status), daemon=True)
+        self.ready = threading.Event()
+        self.changes = queue.SimpleQueue()
+        self.thread = threading.Thread(target=self.listen, args=(callback,), daemon=True)
         self.thread.start()
 
-    def listen(self, callback, report_status):
+    def configure(self, bindings, *, allowed_conflicts=(), commit=None):
+        error = "无法更新全局快捷键，请重启程序后再试。"
+        if not self.ready.wait(2):
+            raise OSError(error)
+        response = Future()
+        self.changes.put((bindings, allowed_conflicts, commit, response))
+        if not _post_thread_message(self.thread_id, WM_REBIND_HOTKEYS, 0, 0):
+            response.cancel()
+            raise OSError(error)
+        while True:
+            try:
+                return response.result(timeout=0.2)
+            except TimeoutError:
+                if response.done():
+                    return response.result()
+                if not self.thread.is_alive():
+                    raise OSError(error) from None
+
+    @staticmethod
+    def rebind(registered, bindings, allowed_conflicts, commit):
+        requested = {}
+        conflicts = []
+        for action, shortcut in bindings.items():
+            identifier = shortcut.registration_id
+            if identifier in registered or _register(None, identifier, 0x4000 | shortcut.modifiers, shortcut.key):
+                requested[identifier] = action
+            else:
+                conflicts.append(action)
+        added = requested.keys() - registered.keys()
+        try:
+            if set(conflicts).issubset(allowed_conflicts):
+                # Keep the old keys reserved until the proposed settings are safely saved.
+                if commit is not None:
+                    commit()
+                for identifier in registered.keys() - requested.keys():
+                    _unregister(None, identifier)
+                registered.clear()
+                registered.update(requested)
+        finally:
+            for identifier in added - registered.keys():
+                _unregister(None, identifier)
+        return tuple(conflicts)
+
+    def listen(self, callback):
         message = W.MSG()
         _peek(C.byref(message), None, 0, 0, 0)
         self.thread_id = _thread_id()
+        self.ready.set()
         registered = {}
-        for identifier, (action, modifiers, key) in HOTKEYS.items():
-            success = bool(_register(None, identifier, 0x4000 | modifiers, key))  # MOD_NOREPEAT
-            if success:
-                registered[identifier] = action
-            report_status(action, success)
-        if not registered:
-            return
         try:
             while _get_message(C.byref(message), None, 0, 0) > 0:
                 if message.message == WM_HOTKEY and message.wParam in registered:
                     callback(registered[message.wParam])
+                elif message.message == WM_REBIND_HOTKEYS:
+                    while not self.changes.empty():
+                        bindings, allowed_conflicts, commit, response = self.changes.get_nowait()
+                        if response.set_running_or_notify_cancel():
+                            try:
+                                response.set_result(self.rebind(registered, bindings, allowed_conflicts, commit))
+                            except Exception as error:
+                                response.set_exception(error)
         finally:
             for identifier in registered:
                 _unregister(None, identifier)
 
     def close(self):
-        if self.thread.is_alive() and self.thread_id:
+        if self.ready.wait(2) and self.thread.is_alive():
             _post_thread_message(self.thread_id, 0x0012, 0, 0)  # WM_QUIT
+            self.thread.join(timeout=1)
 
 
 def _protect(value, function):

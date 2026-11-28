@@ -15,8 +15,9 @@ class ScreenSelection:
 
 
 class ScreenPicker:
-    def __init__(self, root, done):
+    def __init__(self, root, done, dismiss_shortcut):
         self.done = done
+        self.dismiss_shortcut = dismiss_shortcut
         self.left, self.top = windows.virtual_screen_origin()
         self.image = ImageGrab.grab(all_screens=True)
         self.width, self.height = self.image.size
@@ -26,7 +27,7 @@ class ScreenPicker:
 
         self.window = tk.Toplevel(root)
         self.window.withdraw()
-        self.window.title("随译 · 截图选区")
+        self.window.title(f"{windows.APP_NAME} · 截图选区")
         self.window.overrideredirect(True)
         self.window.attributes("-toolwindow", True)
         self.window.attributes("-topmost", True)
@@ -42,7 +43,8 @@ class ScreenPicker:
         point = windows.cursor() or (self.left, self.top)
         left, top, right, _ = windows.monitor_rect(point)
         hint_x, hint_y = (left + right) // 2 - self.left, top - self.top + 26
-        hint = self.canvas.create_text(hint_x, hint_y, text="拖动框选要翻译的区域    Esc 取消",
+        hint = self.canvas.create_text(hint_x, hint_y,
+                                       text=f"拖动框选要翻译的区域    {dismiss_shortcut.label} 取消",
                                        fill="white", font=("Microsoft YaHei UI", 12))
         x0, y0, x1, y1 = self.canvas.bbox(hint)
         background = self.canvas.create_rectangle(x0 - 13, y0 - 6, x1 + 13, y1 + 6,
@@ -53,13 +55,19 @@ class ScreenPicker:
         self.canvas.bind("<ButtonPress-1>", self.press)
         self.canvas.bind("<B1-Motion>", self.drag)
         self.canvas.bind("<ButtonRelease-1>", self.release)
-        self.window.bind("<Escape>", lambda _event: self.cancel())
+        self.window.bind("<KeyPress>", self.key_pressed)
         self.window.bind("<Button-3>", lambda _event: self.cancel())
         self.window.update_idletasks()
         self.window.deiconify()
         hwnd = windows.root_window(self.window.winfo_id())
         windows.show_popup(hwnd, self.left, self.top, self.width, self.height)
         self.canvas.focus_force()
+
+    def key_pressed(self, event):
+        if (event.keycode == self.dismiss_shortcut.key
+                and windows.modifiers_down() == self.dismiss_shortcut.modifiers):
+            self.cancel()
+            return "break"
 
     def point(self, event):
         x = min(max(event.x, 0), self.width)

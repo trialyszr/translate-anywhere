@@ -6,6 +6,7 @@ import tkinter as tk
 from tkinter import font, ttk
 
 import windows
+from shortcuts import DEFAULT_SHORTCUTS, KEY_MODIFIERS, MODIFIERS, Shortcut, modifier_label
 from translator import Settings
 
 BACKGROUND = "#f4f6fa"
@@ -15,64 +16,164 @@ ACCENT = "#175bb5"
 BORDER = "#b8c8dc"
 FONT = "Microsoft YaHei UI"
 HEADWORD_FONT = "Georgia"
-HOVER_MODES = {"按住 Alt 悬停": "alt", "直接悬停": "always"}
+HOVER_MODES = {"按住修饰键悬停": "alt", "直接悬停": "always"}
 PART_OF_SPEECH = re.compile(
     r"^(?:adj|adv|aux|art|conj|det|interj|num|pron|prep|n|v|vi|vt)\.[ \t]+", re.IGNORECASE
 )
 CJK_TEXT = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
+SHORTCUT_HINT = "点击后直接按键。悬停取词可单按 Ctrl。"
+# Tk reports these modifiers in the state of each Windows key event.
+TK_MODIFIER_MASKS = {"Shift": 0x0001, "Ctrl": 0x0004, "Alt": 0x20000}
+WIN_MODIFIER, WIN_KEYS = MODIFIERS["Win"]
+
+
+class ShortcutRecorder(ttk.Button):
+    def __init__(self, parent, value, hint, *, modifiers_only=False, global_key=False):
+        super().__init__(parent, textvariable=value, command=self.start)
+        self.value = value
+        self.hint = hint
+        self.modifiers_only = modifiers_only
+        self.global_key = global_key
+        self.recording = False
+        self.held_modifiers = 0
+        self.win_keys_down = set()
+        self.bind("<KeyPress>", self.press)
+        self.bind("<KeyRelease>", self.release)
+        self.bind("<FocusOut>", lambda _event: self.stop())
+        self.bind("<Unmap>", lambda _event: self.stop())
+
+    def start(self):
+        if self.recording:
+            self.stop()
+            return
+        self.focus_set()
+        self.recording = True
+        self.held_modifiers = 0
+        self.win_keys_down.clear()
+        self.configure(textvariable="", text="请按下快捷键…")
+        self.hint.set(SHORTCUT_HINT)
+
+    def stop(self):
+        if self.recording:
+            self.recording = False
+            self.configure(textvariable=self.value)
+            self.hint.set(SHORTCUT_HINT)
+
+    def press(self, event):
+        if not self.recording:
+            return
+        key = event.keycode
+        if key in WIN_KEYS:
+            self.win_keys_down.add(key)
+        modifier = KEY_MODIFIERS.get(key, 0)
+        flags = modifier | sum(MODIFIERS[name][0] for name, mask in TK_MODIFIER_MASKS.items()
+                               if event.state & mask)
+        if self.win_keys_down:
+            flags |= WIN_MODIFIER
+        if modifier:
+            self.held_modifiers = flags
+            label = modifier_label(flags)
+            self.configure(text=label if self.modifiers_only else f"{label} + …")
+        else:
+            self.record_key(key, flags)
+        return "break"
+
+    def release(self, event):
+        if not self.recording:
+            return
+        self.win_keys_down.discard(event.keycode)
+        if self.modifiers_only and self.held_modifiers and event.keycode in KEY_MODIFIERS:
+            self.complete(modifier_label(self.held_modifiers))
+        return "break"
+
+    def record_key(self, key, flags):
+        if self.modifiers_only:
+            self.held_modifiers = 0
+            self.configure(text="请按下修饰键…")
+            self.hint.set("悬停取词请只按 Ctrl、Alt、Shift 或 Win。")
+            return
+        try:
+            label = Shortcut.from_keys(key, flags, global_key=self.global_key).label
+        except ValueError as error:
+            self.hint.set(str(error))
+        else:
+            self.complete(label)
+
+    def complete(self, label):
+        self.value.set(label)
+        self.stop()
 
 
 class SettingsView:
     def __init__(self, root, settings, languages, save, test, clipboard):
         self.root = root
-        root.title("随译 · 取词与划词")
-        root.attributes("-toolwindow", True)
+        root.title(f"{windows.APP_NAME} · 设置")
         root.configure(background=BACKGROUND)
-        root.minsize(490, 460)
-        font.nametofont("TkDefaultFont").configure(family=FONT, size=10)
+        default_font = font.nametofont("TkDefaultFont")
+        default_font.configure(family=FONT, size=10)
         font.nametofont("TkTextFont").configure(family=FONT, size=10)
+        wrap_length = default_font.measure("0" * 40)
         style = ttk.Style(root)
-        style.configure("Primary.TButton", font=(FONT, 10, "bold"), padding=(14, 6))
+        style.configure("Primary.TButton", font=(FONT, 10, "bold"), padding=(12, 5))
 
-        page = ttk.Frame(root, padding=(26, 20, 26, 20))
+        page = ttk.Frame(root, padding=(14, 12))
         page.grid(sticky="nsew")
         root.rowconfigure(0, weight=1)
         root.columnconfigure(0, weight=1)
+        page.rowconfigure(0, weight=1)
         page.columnconfigure(0, weight=1)
-        ttk.Label(page, text="随译", font=(FONT, 22, "bold"), foreground=INK).grid(sticky="w")
 
-        api = ttk.LabelFrame(page, text="翻译 API", padding=(12, 10))
-        api.grid(sticky="ew", pady=(14, 10))
-        api.columnconfigure(1, weight=1)
+        tabs = ttk.Notebook(page)
+        tabs.grid(sticky="nsew", pady=(0, 10))
+        api = ttk.Frame(tabs, padding=(12, 10))
+        input_box = ttk.Frame(tabs, padding=(12, 10))
+        shortcut_page = ttk.Frame(tabs, padding=(12, 10))
+        for tab, label in ((api, "翻译 API"), (input_box, "触发方式"), (shortcut_page, "快捷键")):
+            tab.columnconfigure(1, weight=1)
+            tabs.add(tab, text=label)
+
         self.values = {name: (tk.BooleanVar(value=value) if isinstance(value, bool)
                               else tk.StringVar(value=value))
                        for name, value in asdict(settings).items()}
         for row, (label, name) in enumerate((("API 地址", "api_url"), ("模型", "model"),
                                               ("API 密钥", "api_key"), ("目标语言", "target"))):
-            ttk.Label(api, text=label).grid(row=row, column=0, sticky="w", padx=(0, 12), pady=4)
+            ttk.Label(api, text=label).grid(row=row, column=0, sticky="w", padx=(0, 12), pady=3)
             ttk.Entry(api, textvariable=self.values[name], show="●" if name == "api_key" else "",
-                      width=37).grid(row=row, column=1, sticky="ew", pady=4)
+                      width=30).grid(row=row, column=1, sticky="ew", pady=3)
         ttk.Label(api, text="支持 OpenAI 兼容接口。密钥可留空。", foreground=MUTED).grid(
             row=4, column=1, sticky="w", pady=(3, 0))
 
-        input_box = ttk.LabelFrame(page, text="触发方式", padding=(12, 10))
-        input_box.grid(sticky="ew", pady=(0, 10))
-        input_box.columnconfigure(1, weight=1)
-        self.hover_label = tk.StringVar(value=next((k for k, v in HOVER_MODES.items()
-                                                   if v == settings.hover), "按住 Alt 悬停"))
+        self.hover_label = tk.StringVar(value=next(k for k, v in HOVER_MODES.items() if v == settings.hover))
         self.ocr_label = tk.StringVar(value=settings.ocr_language or "自动")
         toggles = ttk.Frame(input_box)
-        toggles.grid(row=0, column=0, columnspan=2, sticky="w", pady=4)
+        toggles.grid(row=0, column=0, columnspan=2, sticky="w", pady=3)
         ttk.Checkbutton(toggles, text="开启取词", variable=self.values["hover_enabled"]).pack(side="left")
         ttk.Checkbutton(toggles, text="开启划词", variable=self.values["selection"]).pack(side="left", padx=(18, 0))
-        ttk.Label(input_box, text="取词方式").grid(row=1, column=0, sticky="w", padx=(0, 12), pady=4)
+        ttk.Label(input_box, text="取词方式").grid(row=1, column=0, sticky="w", padx=(0, 12), pady=3)
         ttk.Combobox(input_box, textvariable=self.hover_label, values=list(HOVER_MODES),
-                     state="readonly", width=18).grid(row=1, column=1, sticky="w", pady=4)
+                     state="readonly", width=18).grid(row=1, column=1, sticky="w", pady=3)
         ttk.Checkbutton(input_box, text="取不到文字时使用本地 OCR", variable=self.values["ocr"]).grid(
-            row=2, column=0, columnspan=2, sticky="w", pady=4)
-        ttk.Label(input_box, text="OCR 语言").grid(row=3, column=0, sticky="w", pady=4)
+            row=2, column=0, columnspan=2, sticky="w", pady=3)
+        ttk.Label(input_box, text="OCR 语言").grid(row=3, column=0, sticky="w", padx=(0, 12), pady=3)
         ttk.Combobox(input_box, textvariable=self.ocr_label, values=["自动", *languages],
-                     state="readonly", width=18).grid(row=3, column=1, sticky="w", pady=4)
+                     state="readonly", width=18).grid(row=3, column=1, sticky="w", pady=3)
+
+        self.shortcut_inputs = []
+        shortcut_hint = tk.StringVar(value=SHORTCUT_HINT)
+        for row, (label, name) in enumerate((
+                ("截图翻译", "screenshot_hotkey"), ("剪贴板翻译", "clipboard_hotkey"),
+                ("悬停取词", "hover_modifier"), ("取消 / 收起", "dismiss_hotkey"))):
+            ttk.Label(shortcut_page, text=label).grid(row=row, column=0, sticky="w", padx=(0, 12), pady=3)
+            recorder = ShortcutRecorder(shortcut_page, self.values[name], shortcut_hint,
+                                        modifiers_only=name == "hover_modifier",
+                                        global_key=name in {"screenshot_hotkey", "clipboard_hotkey"})
+            recorder.grid(row=row, column=1, sticky="ew", pady=3)
+            self.shortcut_inputs.append(recorder)
+        ttk.Label(shortcut_page, textvariable=shortcut_hint,
+                  foreground=MUTED, wraplength=wrap_length).grid(
+            row=4, columnspan=2, sticky="w", pady=(6, 8))
+        ttk.Button(shortcut_page, text="恢复默认快捷键", command=self.reset_shortcuts).grid(
+            row=5, columnspan=2, sticky="w")
 
         commands = ttk.Frame(page)
         commands.grid(sticky="ew")
@@ -81,14 +182,34 @@ class SettingsView:
         self.test_button.pack(side="left", padx=8)
         ttk.Button(commands, text="翻译剪贴板", command=clipboard).pack(side="right")
         self.status = tk.StringVar()
-        self.hotkey_hint = tk.StringVar(value="复制后按 Ctrl + Shift + Y 可翻译剪贴板。")
-        self.screenshot_hint = tk.StringVar(value="截图翻译：Ctrl + Alt + D，或从托盘菜单启动。")
-        ttk.Label(page, textvariable=self.status, foreground=ACCENT, wraplength=440).grid(
+        self.hotkey_hint = tk.StringVar()
+        self.screenshot_hint = tk.StringVar()
+        ttk.Label(page, textvariable=self.status, foreground=ACCENT, wraplength=wrap_length).grid(
             sticky="w", pady=(9, 4))
-        ttk.Label(page, textvariable=self.hotkey_hint, foreground=MUTED, wraplength=440).grid(sticky="w")
-        ttk.Label(page, textvariable=self.screenshot_hint, foreground=MUTED, wraplength=440).grid(sticky="w")
-        ttk.Label(page, text="关闭窗口后，随译会在托盘继续运行。", foreground=MUTED).grid(
+        ttk.Label(page, textvariable=self.hotkey_hint, foreground=MUTED, wraplength=wrap_length).grid(sticky="w")
+        ttk.Label(page, textvariable=self.screenshot_hint, foreground=MUTED, wraplength=wrap_length).grid(sticky="w")
+        ttk.Label(page, text="关闭窗口后，程序会在托盘继续运行。", foreground=MUTED).grid(
             sticky="w", pady=(3, 0))
+        root.update_idletasks()
+        root.minsize(page.winfo_reqwidth(), page.winfo_reqheight())
+
+    @property
+    def shortcut_recorder(self):
+        return next((recorder for recorder in self.shortcut_inputs if recorder.recording), None)
+
+    def reset_shortcuts(self):
+        for recorder in self.shortcut_inputs:
+            recorder.stop()
+        for name, value in DEFAULT_SHORTCUTS.items():
+            self.values[name].set(value)
+
+    def update_shortcut_hints(self, bindings, conflicts):
+        clipboard = bindings["clipboard"].label
+        screenshot = bindings["screenshot"].label
+        self.hotkey_hint.set(f"剪贴板快捷键 {clipboard} 不可用，可点击「翻译剪贴板」。"
+                             if "clipboard" in conflicts else f"复制后按 {clipboard} 可翻译剪贴板。")
+        self.screenshot_hint.set(f"截图快捷键 {screenshot} 不可用，可从托盘菜单启动。"
+                                 if "screenshot" in conflicts else f"截图翻译：{screenshot}，或从托盘菜单启动。")
 
     def settings(self):
         values = {name: var.get().strip() if isinstance(var, tk.StringVar) else var.get()
@@ -109,7 +230,7 @@ class Popup:
 
     def __init__(self, root):
         self.window = tk.Toplevel(root)
-        self.window.title("随译 · 翻译结果")
+        self.window.title(f"{windows.APP_NAME} · 翻译结果")
         self.window.withdraw()
         self.window.overrideredirect(True)
         self.window.configure(background=BORDER, highlightthickness=0)

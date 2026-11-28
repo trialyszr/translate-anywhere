@@ -9,6 +9,7 @@ import tkinter as tk
 import windows
 from capture import CaptureError, Target, capture, ocr_languages, screenshot_text
 from screenshot import ScreenPicker
+from shortcuts import hover_modifiers
 from translator import Settings, TranslationError, translate
 from tray import Tray
 from ui import Popup, SettingsView
@@ -67,17 +68,13 @@ class App:
         self.screen_picker = None
         self.screenshot_timer = None
         self.left_down = windows.key_down(windows.VK_LEFT)
-        self.escape_down = False
+        self.dismiss_down = False
         self.drag = None
         self.pending_drag = None
         self.dragged = False
         self.stationary = None
         self.stationary_since = 0
         self.hover_attempted = False
-        self.hotkey = windows.GlobalHotkeys(
-            lambda action: self.events.put((action,)),
-            lambda action, registered: self.events.put(("hotkey_status", action, registered)),
-        )
         error = ""
         try:
             self.settings = Settings.load()
@@ -85,15 +82,31 @@ class App:
             self.settings = Settings()
             error = "无法读取已保存的设置，请重新填写后保存。"
         self.settings_load_failed = bool(error)
+        self.dismiss_shortcut = self.settings.dismissal()
+        self.hover_modifiers = hover_modifiers(self.settings.hover_modifier)
+        self.hotkey = windows.GlobalHotkeys(lambda action: self.events.put(("hotkey", action)))
+        bindings = self.settings.global_shortcuts()
+        try:
+            self.hotkey_conflicts = self.hotkey.configure(bindings, allowed_conflicts=bindings)
+        except OSError:
+            self.hotkey_conflicts = tuple(bindings)
         try:
             languages = ocr_languages()
         except OSError:
             languages = []
         self.view = SettingsView(root, self.settings, languages, self.save, self.test, self.clipboard)
+        self.view.update_shortcut_hints(bindings, self.hotkey_conflicts)
         self.view.status.set(error or ("翻译功能已开启。" if self.settings.api_url
                                        else "填写 API 地址和模型，保存后即可使用。"))
         self.popup = Popup(root)
         self.hwnd = windows.root_window(root.winfo_id())
+        self.settings_centered = False
+        try:
+            self.settings_owner = windows.settings_window_owner(self.hwnd)
+        except OSError:
+            self.settings_owner = None
+            root.attributes("-toolwindow", True)
+            self.hwnd = windows.root_window(root.winfo_id())
         self.tray = Tray(self.events.put, self.settings)
         root.protocol("WM_DELETE_WINDOW", self.hide_settings)
         if error or not (self.settings.api_url and self.settings.model):
@@ -101,6 +114,9 @@ class App:
         root.after(POLL_MS, self.poll)
 
     def show_settings(self):
+        if not self.settings_centered:
+            self.root.update_idletasks()
+            self.settings_centered = windows.center_window(self.hwnd, windows.cursor() or (0, 0))
         self.root.deiconify()
         self.root.lift()
         self.root.focus_force()
@@ -119,15 +135,31 @@ class App:
         self.popup.hide()
 
     def save(self):
+        recorder = self.view.shortcut_recorder
+        if recorder is not None:
+            recorder.stop()
         try:
             settings = self.view.settings()
-            settings.save()
+            bindings = settings.global_shortcuts()
+            current = self.settings.global_shortcuts()
+            allowed = {action for action in self.hotkey_conflicts if bindings[action] == current[action]}
+            conflicts = self.hotkey.configure(bindings, allowed_conflicts=allowed, commit=settings.save)
         except (ValueError, OSError) as error:
             self.view.status.set(str(error))
+            return
+        rejected = [f"{TITLES[action]}（{bindings[action].label}）" for action in conflicts if action not in allowed]
+        if rejected:
+            self.view.status.set("以下快捷键已被占用或由系统保留：" + "、".join(rejected) + "。")
             return
         self.dismiss()
         self.settings = settings
         self.settings_load_failed = False
+        self.dismiss_shortcut = settings.dismissal()
+        self.hover_modifiers = hover_modifiers(settings.hover_modifier)
+        self.dismiss_down = (windows.modifiers_down() == self.dismiss_shortcut.modifiers
+                             and windows.key_down(self.dismiss_shortcut.key))
+        self.hotkey_conflicts = conflicts
+        self.view.update_shortcut_hints(bindings, conflicts)
         self.drag = None
         self.dragged = False
         self.tray.update_settings(settings)
@@ -208,7 +240,7 @@ class App:
     def open_screen_picker(self):
         self.screenshot_timer = None
         try:
-            self.screen_picker = ScreenPicker(self.root, self.screenshot_selected)
+            self.screen_picker = ScreenPicker(self.root, self.screenshot_selected, self.dismiss_shortcut)
         except (OSError, tk.TclError):
             self.show_settings()
             self.view.status.set("无法截取屏幕，请重新尝试。")
@@ -272,6 +304,13 @@ class App:
     def process_events(self):
         while not self.events.empty():
             event, *values = self.events.get_nowait()
+            if event == "hotkey":
+                event = values[0]
+                recorder = self.view.shortcut_recorder
+                if recorder is not None:
+                    shortcut = self.settings.global_shortcuts()[event]
+                    recorder.record_key(shortcut.key, shortcut.modifiers)
+                    continue
             if event == "clipboard":
                 self.clipboard()
             elif event == "screenshot":
@@ -286,20 +325,17 @@ class App:
             elif event == "tray_error":
                 self.tray_failed = True
                 self.show_settings()
-                self.view.status.set("托盘图标启动失败。关闭窗口将退出随译。")
-            elif event == "hotkey_status":
-                action, registered = values
-                if not registered and action == "clipboard":
-                    self.view.hotkey_hint.set("剪贴板快捷键不可用，可点击「翻译剪贴板」。")
-                elif not registered and action == "screenshot":
-                    self.view.screenshot_hint.set("截图快捷键不可用，可从托盘菜单启动。")
+                self.view.status.set("托盘图标启动失败。关闭窗口将退出程序。")
             elif event == "captured":
                 request, text, error = values
                 if request is not self.active:
                     continue
                 if error or (not text and request.mode == "selection"):
+                    clipboard = self.settings.global_shortcuts()["clipboard"].label
+                    retry = ("可手动复制，再使用设置中的「翻译剪贴板」。" if "clipboard" in self.hotkey_conflicts
+                             else f"可手动复制，再按 {clipboard} 翻译。")
                     self.popup.present(request.target.point, TITLES[request.mode], text=(
-                        error or "当前控件未返回可复制的选区。可手动复制，再按 Ctrl + Shift + Y 翻译。"
+                        error or ("当前控件未返回可复制的选区。" + retry)
                     ))
                 elif text:
                     self.request_translation(request, text)
@@ -318,14 +354,19 @@ class App:
 
     def update_gestures(self, point):
         left_down = windows.key_down(windows.VK_LEFT)
-        escape_down = windows.key_down(windows.VK_ESCAPE)
-        if escape_down and not self.escape_down:
+        modifiers = windows.modifiers_down()
+        dismiss_down = modifiers == self.dismiss_shortcut.modifiers and windows.key_down(self.dismiss_shortcut.key)
+        if self.view.shortcut_recorder is not None:
+            self.left_down = left_down
+            self.dismiss_down = dismiss_down
+            return
+        if dismiss_down and not self.dismiss_down:
             if self.screenshot_timer or self.screen_picker:
                 self.cancel_screenshot()
             elif self.active is not None:
                 self.dismiss()
                 self.hover_attempted = True
-        self.escape_down = escape_down
+        self.dismiss_down = dismiss_down
         button_changed = left_down != self.left_down
         self.left_down = left_down
         if self.screenshot_timer or self.screen_picker:
@@ -371,8 +412,7 @@ class App:
         if (self.active and self.active.mode == "hover"
                 and distance(self.active.target.point, point) > HOVER_RADIUS):
             self.dismiss()
-        alt_down = windows.key_down(windows.VK_ALT)
-        if self.settings.hover == "alt" and not alt_down:
+        if self.settings.hover == "alt" and modifiers & self.hover_modifiers != self.hover_modifiers:
             self.reset_hover()
             return
         if self.stationary is None or distance(self.stationary, point) > HOVER_RADIUS:
@@ -409,6 +449,8 @@ class App:
         self.hotkey.close()
         self.tray.close()
         self.root.destroy()
+        if self.settings_owner:
+            windows.destroy_window(self.settings_owner)
 
 
 def main():
