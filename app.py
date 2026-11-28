@@ -7,10 +7,11 @@ from time import monotonic
 import tkinter as tk
 
 import windows
-from capture import CaptureError, Target, capture, ocr_languages, screenshot_text
+from capture import CaptureError, Target, capture, ocr_languages, screenshot_blocks
+from image_translation import compose_translation
 from screenshot import ScreenPicker
 from shortcuts import hover_modifiers
-from translator import Settings, TranslationError, translate
+from translator import Settings, TranslationError, translate, translate_blocks
 from tray import Tray
 from ui import Popup, SettingsView
 
@@ -51,6 +52,7 @@ class Request:
     mode: str
     target: Target
     settings: Settings
+    screen_bounds: tuple[int, int, int, int] | None = None
 
 
 class App:
@@ -255,9 +257,32 @@ class App:
     def screenshot_selected(self, selection):
         self.screen_picker = None
         self.left_down = windows.key_down(windows.VK_LEFT)
-        if selection:
-            self.read_capture("screenshot", Target(selection.anchor, 0),
-                              lambda request: screenshot_text(selection.image, request.settings.ocr_language))
+        if selection is None:
+            return
+        self.dismiss()
+        request = Request("screenshot", Target(selection.bounds[:2], 0), self.settings, selection.bounds)
+        self.active = request
+        self.waiting_for_translation = True
+
+        def work():
+            if request is not self.active:
+                return
+            try:
+                blocks = screenshot_blocks(selection.image, request.settings.ocr_language)
+                if request is not self.active:
+                    return
+                translations = translate_blocks((block.text for block in blocks), request.settings)
+                if request is not self.active:
+                    return
+                image = compose_translation(selection.image, blocks, translations)
+            except (CaptureError, TranslationError) as error:
+                self.events.put(("screenshot_result", request, None, "", str(error)))
+            except Exception:
+                self.events.put(("screenshot_result", request, None, "", "无法生成截图译图，请重新截图。"))
+            else:
+                self.events.put(("screenshot_result", request, image, "\n".join(translations), ""))
+
+        self.translation_worker.submit(work)
 
     def lookup(self, request, text, settings):
         try:
@@ -347,6 +372,14 @@ class App:
                 elif request is self.active:
                     self.waiting_for_translation = False
                     self.popup.present(request.target.point, TITLES[request.mode], text, error, answer)
+            elif event == "screenshot_result":
+                request, image, answer, error = values
+                if request is self.active:
+                    self.waiting_for_translation = False
+                    if image is not None:
+                        self.popup.present_screenshot(request.screen_bounds, image, answer)
+                    else:
+                        self.popup.present(request.target.point, TITLES["screenshot"], text=error)
 
     def reset_hover(self):
         self.stationary = None

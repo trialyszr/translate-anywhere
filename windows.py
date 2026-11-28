@@ -271,6 +271,10 @@ def round_window(hwnd, width, height, radius):
         _delete_gdi_object(region)
 
 
+def clear_window_region(hwnd):
+    _set_window_region(hwnd, None, True)
+
+
 class AppInstance:
     """Signal the running app to reopen settings when launched again."""
 

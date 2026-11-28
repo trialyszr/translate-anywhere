@@ -5,6 +5,8 @@ import re
 import tkinter as tk
 from tkinter import font, ttk
 
+from PIL import ImageTk
+
 import windows
 from shortcuts import DEFAULT_SHORTCUTS, KEY_MODIFIERS, MODIFIERS, Shortcut, modifier_label
 from translator import Settings
@@ -21,7 +23,7 @@ PART_OF_SPEECH = re.compile(
     r"^(?:adj|adv|aux|art|conj|det|interj|num|pron|prep|n|v|vi|vt)\.[ \t]+", re.IGNORECASE
 )
 CJK_TEXT = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
-SHORTCUT_HINT = "点击后直接按键。悬停取词可单按 Ctrl。"
+SHORTCUT_HINT = "点击后直接按键。悬停取词可设为 Ctrl。"
 # Tk reports these modifiers in the state of each Windows key event.
 TK_MODIFIER_MASKS = {"Shift": 0x0001, "Ctrl": 0x0004, "Alt": 0x20000}
 WIN_MODIFIER, WIN_KEYS = MODIFIERS["Win"]
@@ -242,6 +244,9 @@ class Popup:
         self.bounds = None
         self.answer = ""
         self.anchor = None
+        self.screenshot = False
+        self.screenshot_photo = None
+        self.screenshot_label = tk.Label(self.window, borderwidth=0, highlightthickness=0, padx=0, pady=0)
         self.dpi = 96
         self.panel = tk.Frame(self.window, bg="white")
         self.panel.pack(fill="both", expand=True)
@@ -270,6 +275,7 @@ class Popup:
                                      activebackground=BORDER, activeforeground=ACCENT,
                                      bd=0, cursor="hand2", command=self.copy)
         self.copy_button.pack(side="right")
+        self.window.bind("<Button-3>", self.copy_screenshot)
 
     def scaled(self, pixels):
         return max(1, round(pixels * self.dpi / 96))
@@ -278,16 +284,36 @@ class Popup:
         # Negative Tk font sizes are device pixels, independent of global Tk scaling.
         return -max(1, round(points * self.dpi / 72))
 
-    def present(self, anchor, title, source="", text="", answer=""):
-        self.answer = answer
-        left, top, right, bottom = windows.monitor_rect(anchor, work_area=True)
+    def prepare(self, x, y, width, height, geometry=""):
         # Move the transparent window to the target monitor before measuring its content.
         self.window.attributes("-alpha", 0.0)
         windows.nonactivating_popup(self.hwnd)
+        self.window.geometry(geometry)
         self.window.deiconify()
-        windows.show_popup(self.hwnd, left, top, min(64, right - left), min(64, bottom - top))
+        windows.show_popup(self.hwnd, x, y, width, height)
         self.window.update_idletasks()
         self.dpi = windows.window_dpi(self.hwnd) or round(self.window.winfo_fpixels("1i")) or 96
+
+    def set_body(self, content, columns):
+        self.body.configure(state="normal", width=columns, height=1, spacing2=self.scaled(3),
+                            wrap="char" if CJK_TEXT.search(content) else "word")
+        self.body.delete("1.0", "end")
+        self.body.insert("1.0", content)
+        self.body.configure(state="disabled")
+
+    def configure_copy(self):
+        self.copy_button.configure(text="复制译文", font=(FONT, self.font_size(9), "bold"),
+                                   padx=self.scaled(9), pady=self.scaled(3))
+
+    def present(self, anchor, title, source="", text="", answer=""):
+        self.answer = answer
+        self.screenshot = False
+        self.screenshot_label.pack_forget()
+        self.panel.pack(fill="both", expand=True)
+        left, top, right, bottom = windows.monitor_rect(anchor, work_area=True)
+        self.prepare(left, top, min(64, right - left), min(64, bottom - top))
+        self.title.pack(fill="x", before=self.body_frame)
+        self.rule.pack(fill="x", before=self.body_frame)
 
         border = self.scaled(1)
         padding = self.scaled(self.PANEL_PADDING)
@@ -310,17 +336,12 @@ class Popup:
                              font=(headline_family, self.font_size(19 if compact_headword else 11),
                                    "normal" if secondary_source else "bold"))
         if answer:
-            self.copy_button.configure(text="复制译文", font=(FONT, self.font_size(9), "bold"),
-                                       padx=self.scaled(9), pady=self.scaled(3))
-            self.footer.pack(fill="x", pady=(self.scaled(9), 0))
+            self.configure_copy()
+            self.footer.pack(side="top", fill="x", pady=(self.scaled(9), 0))
         else:
             self.footer.pack_forget()
 
-        content = answer or text
-        self.body.configure(state="normal", width=columns, height=1, spacing2=self.scaled(3),
-                            wrap="char" if CJK_TEXT.search(content) else "word")
-        self.body.delete("1.0", "end")
-        self.body.insert("1.0", content)
+        self.set_body(answer or text, columns)
         indent = 0
         for number, line in enumerate(answer.splitlines(), 1):
             prefix = PART_OF_SPEECH.match(line)
@@ -329,7 +350,6 @@ class Popup:
                 self.body.tag_add("definition", f"{number}.0", f"{number}.end")
                 indent = max(indent, self.label_font.measure(prefix.group()))
         self.body.tag_configure("definition", lmargin2=indent, spacing3=self.scaled(7), wrap="char")
-        self.body.configure(state="disabled")
         self.scroll.pack_forget()
         self.window.update_idletasks()
         # The text widget must have its full measuring width before counting wrapped rows.
@@ -361,6 +381,23 @@ class Popup:
         self.anchor = anchor
         self.body.yview_moveto(0)
 
+    def present_screenshot(self, bounds, image, answer):
+        self.answer = answer
+        self.screenshot = True
+        left, top, right, bottom = bounds
+        width, height = right - left, bottom - top
+        self.prepare(left, top, width, height, f"{width}x{height}")
+        windows.clear_window_region(self.hwnd)
+        self.panel.pack_forget()
+        self.screenshot_photo = ImageTk.PhotoImage(image, master=self.window)
+        self.screenshot_label.configure(image=self.screenshot_photo)
+        self.screenshot_label.pack(fill="both", expand=True)
+        self.window.update_idletasks()
+        windows.show_popup(self.hwnd, left, top, width, height)
+        self.bounds = bounds
+        self.anchor = (left, top)
+        self.window.attributes("-alpha", 1.0)
+
     def near(self, point):
         if self.bounds is None:
             return False
@@ -372,6 +409,9 @@ class Popup:
 
     def hide(self):
         self.window.withdraw()
+        if self.screenshot_photo is not None:
+            self.screenshot_label.configure(image="")
+            self.screenshot_photo = None
         self.bounds = None
         self.anchor = None
         self.answer = ""
@@ -381,3 +421,8 @@ class Popup:
             self.window.clipboard_clear()
             self.window.clipboard_append(self.answer)
             self.copy_button.configure(text="已复制")
+
+    def copy_screenshot(self, _event):
+        if self.screenshot and self.answer:
+            self.copy()
+            return "break"

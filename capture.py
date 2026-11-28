@@ -2,6 +2,7 @@
 
 import asyncio
 from dataclasses import dataclass
+from math import ceil, floor
 import os
 from time import sleep
 import unicodedata
@@ -14,6 +15,7 @@ from winrt.windows.graphics.imaging import BitmapPixelFormat, SoftwareBitmap
 from winrt.windows.media.ocr import OcrEngine
 
 from clipboard import ClipboardError, copy_selection
+from image_translation import TextBlock
 from translator import TEXT_LIMIT
 from windows import (classic_edit_selection, foreground_window, monitor_rect, password_edit_at,
                      root_window, window_at, window_process)
@@ -189,7 +191,7 @@ def screen_word(point, language):
     return asyncio.run(recognize_at(image, ((x - crop[0]) * 2, (y - crop[1]) * 2), language))
 
 
-def screenshot_text(image, language):
+def screenshot_blocks(image, language):
     maximum = OcrEngine.max_image_dimension
     scale = min(2.0, maximum / max(image.size))
     size = tuple(max(1, round(side * scale)) for side in image.size)
@@ -197,12 +199,38 @@ def screenshot_text(image, language):
     if size != image.size:
         grayscale = grayscale.resize(size, Image.Resampling.LANCZOS)
     result = asyncio.run(recognize(grayscale, language))
-    text = "\n".join(line.text.strip() for line in result.lines if line.text.strip())
-    if not text:
+    scale_x, scale_y = image.width / size[0], image.height / size[1]
+    blocks = []
+    for line in result.lines:
+        groups = []
+        for word in line.words:
+            rect = word.bounding_rect
+            box = (max(0, floor(rect.x * scale_x)), max(0, floor(rect.y * scale_y)),
+                   min(image.width, ceil((rect.x + rect.width) * scale_x)),
+                   min(image.height, ceil((rect.y + rect.height) * scale_y)))
+            if not word.text.strip() or box[0] >= box[2] or box[1] >= box[3]:
+                continue
+            if not groups:
+                groups.append([])
+            if groups[-1]:
+                previous = groups[-1][-1][1]
+                gap = max(box[0] - previous[2], previous[0] - box[2])
+                # OCR can combine distant labels on the same row into one line.
+                if gap > 1.5 * max(box[3] - box[1], previous[3] - previous[1]):
+                    groups.append([])
+            groups[-1].append((word.text, box))
+        for group in groups:
+            words = tuple(box for _, box in group)
+            bounds = (min(box[0] for box in words), min(box[1] for box in words),
+                      max(box[2] for box in words), max(box[3] for box in words))
+            text = line.text.strip() if len(groups) == 1 else " ".join(word for word, _ in group)
+            if text:
+                blocks.append(TextBlock(text, bounds, words))
+    if not blocks:
         raise CaptureError("截图里没有识别到文字。请重新框选，或检查 OCR 语言。")
-    if len(text) > TEXT_LIMIT:
+    if sum(len(block.text) for block in blocks) > TEXT_LIMIT:
         raise CaptureError(f"截图文字超过 {TEXT_LIMIT} 字，请缩小选区。")
-    return text
+    return blocks
 
 
 def capture(target, settings, clipboard_window=None, still_active=lambda: True):

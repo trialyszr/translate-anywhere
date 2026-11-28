@@ -11,7 +11,7 @@ import windows
 @dataclass(frozen=True)
 class ScreenSelection:
     image: Image.Image
-    anchor: tuple[int, int]
+    bounds: tuple[int, int, int, int]
 
 
 class ScreenPicker:
@@ -121,7 +121,7 @@ class ScreenPicker:
                 self.canvas.itemconfigure(item, state="normal")
             return
         selection = ScreenSelection(self.image.crop((x0, y0, x1, y1)),
-                                    (self.left + point[0], self.top + point[1]))
+                                    (self.left + x0, self.top + y0, self.left + x1, self.top + y1))
         self.finish(selection)
 
     def cancel(self):
