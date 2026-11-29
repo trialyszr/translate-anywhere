@@ -11,6 +11,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 
 Box = tuple[int, int, int, int]
+INPAINT_RADIUS = 3
 
 
 @dataclass(frozen=True)
@@ -31,6 +32,43 @@ def image_font(size):
     return ImageFont.load_default(size=size)
 
 
+def horizontal_strokes(foreground, length):
+    # Bridge narrow seams in rules, then check the density of the original pixels.
+    joined = cv2.morphologyEx(foreground, cv2.MORPH_CLOSE, np.ones((1, 3), np.uint8))
+    transitions = np.diff(np.pad(joined.astype(np.int8), ((0, 0), (1, 1))), axis=1)
+    rows, starts = np.nonzero(transitions == 1)
+    _, ends = np.nonzero(transitions == -1)
+    protected = np.zeros_like(foreground)
+    long_runs = ends - starts >= length
+    for row, start, end in zip(rows[long_runs], starts[long_runs], ends[long_runs]):
+        if foreground[row, start:end].sum() >= (end - start) * 0.94:
+            protected[row, start:end] = 1
+    return protected
+
+
+def protect_block_rules(pixels, bounds, structure):
+    left, top, right, bottom = bounds
+    length = max(16, 3 * (bottom - top) // 2)
+    height, width = structure.shape
+    area = np.s_[max(0, top - INPAINT_RADIUS):min(height, bottom + INPAINT_RADIUS),
+                 max(0, left - INPAINT_RADIUS):min(width, right + INPAINT_RADIUS)]
+    region = pixels[area].astype(np.int16)
+    if length > region.shape[1]:
+        return
+    background = np.median(region.reshape(-1, 3), axis=0)
+    foreground = (np.max(np.abs(region - background), axis=2) >= 24).astype(np.uint8)
+    strokes = horizontal_strokes(foreground, length)
+    # A single row of joined-up serifs can look like a rule. Require neighboring
+    # rows for broken strokes and still accept solid one-pixel rules.
+    adjacent = np.zeros_like(strokes)
+    adjacent[1:] |= strokes[:-1]
+    adjacent[:-1] |= strokes[1:]
+    kernel_width = length if length % 2 else length + 1
+    solid = cv2.morphologyEx(foreground, cv2.MORPH_OPEN, np.ones((1, kernel_width), np.uint8),
+                             borderType=cv2.BORDER_CONSTANT, borderValue=0)
+    structure[area] |= (strokes & adjacent) | solid
+
+
 def word_mask(pixels, bounds):
     x0, y0, x1, y1 = bounds
     height, width = pixels.shape[:2]
@@ -39,9 +77,29 @@ def word_mask(pixels, bounds):
     patch = pixels[top:bottom, left:right].astype(np.int16)
     x, y = x0 - left, y0 - top
     w, h = x1 - x0, y1 - y0
-    edge = np.concatenate((patch[:y].reshape(-1, 3), patch[y + h:].reshape(-1, 3),
-                           patch[y:y + h, :x].reshape(-1, 3),
-                           patch[y:y + h, x + w:].reshape(-1, 3)))
+    inside = np.s_[y:y + h, x:x + w]
+    border = np.ones(patch.shape[:2], dtype=bool)
+    border[inside] = False
+    if not border.any():
+        return None
+    background = np.median(patch[border], axis=0)
+    high_contrast = (np.max(np.abs(patch - background), axis=2) >= 12).astype(np.uint8)
+
+    # A straight stroke continuing outside both sides of a word can be a table rule.
+    protected = np.zeros_like(high_contrast)
+    if x and right > x1:
+        protected |= horizontal_strokes(high_contrast, w + 2)
+    if y and bottom > y1:
+        protected |= cv2.morphologyEx(high_contrast, cv2.MORPH_OPEN,
+                                     np.ones((h + 2, 1), np.uint8),
+                                     borderType=cv2.BORDER_CONSTANT, borderValue=0)
+    border &= protected == 0
+    if w >= 12:
+        # An underline can end near the last letter and still cover the sampling rows.
+        rules = horizontal_strokes(high_contrast, w * 9 // 10)
+        border[:y] &= rules[:y] == 0
+        border[y + h:] &= rules[y + h:] == 0
+    edge = patch[border]
     if not edge.size:
         return None
     background = np.median(edge, axis=0)
@@ -49,19 +107,7 @@ def word_mask(pixels, bounds):
     if noise > 55:
         return None
     distance = np.max(np.abs(patch - background), axis=2)
-    foreground = (distance >= max(12, noise + 8)).astype(np.uint8)
-
-    # A straight stroke continuing outside both sides of a word can be a table rule.
-    protected = np.zeros_like(foreground)
-    if x and right > x1:
-        protected |= cv2.morphologyEx(foreground, cv2.MORPH_OPEN,
-                                     np.ones((1, w + 2), np.uint8),
-                                     borderType=cv2.BORDER_CONSTANT, borderValue=0)
-    if y and bottom > y1:
-        protected |= cv2.morphologyEx(foreground, cv2.MORPH_OPEN,
-                                     np.ones((h + 2, 1), np.uint8),
-                                     borderType=cv2.BORDER_CONSTANT, borderValue=0)
-    inside = np.s_[y:y + h, x:x + w]
+    foreground = distance >= max(12, noise + 8)
     ink = (foreground[inside] != 0) & (protected[inside] == 0)
     if not ink.any():
         return None
@@ -138,6 +184,7 @@ def compose_translation(image, blocks, translations):
         if layer is None:
             continue
         layers.append((layer, block.bounds))
+        protect_block_rules(pixels, block.bounds, structure)
         for (x0, y0, x1, y1), (ink, protected, _) in zip(block.words, words):
             mask[y0:y1, x0:x1] |= ink
             structure[y0:y1, x0:x1] |= protected
@@ -145,7 +192,9 @@ def compose_translation(image, blocks, translations):
         return image.copy()
 
     mask[structure != 0] = 0
-    repaired = cv2.inpaint(pixels, mask, 3, cv2.INPAINT_TELEA)
+    # Hide the rules from inpainting so their color does not bleed into erased text.
+    repaired = cv2.inpaint(pixels, mask | structure, INPAINT_RADIUS, cv2.INPAINT_TELEA)
+    repaired[structure != 0] = pixels[structure != 0]
     result = Image.fromarray(repaired)
     for layer, (left, top, right, bottom) in layers:
         alpha = np.asarray(layer.getchannel("A")).copy()

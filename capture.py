@@ -7,6 +7,7 @@ import os
 from time import sleep
 import unicodedata
 
+import numpy as np
 from PIL import Image, ImageGrab
 import uiautomation as automation
 from comtypes import COMError
@@ -191,23 +192,21 @@ def screen_word(point, language):
     return asyncio.run(recognize_at(image, ((x - crop[0]) * 2, (y - crop[1]) * 2), language))
 
 
-def screenshot_blocks(image, language):
+async def screenshot_ocr(image, language, top=0):
     maximum = OcrEngine.max_image_dimension
     scale = min(2.0, maximum / max(image.size))
     size = tuple(max(1, round(side * scale)) for side in image.size)
-    grayscale = image.convert("L")
-    if size != image.size:
-        grayscale = grayscale.resize(size, Image.Resampling.LANCZOS)
-    result = asyncio.run(recognize(grayscale, language))
+    grayscale = image.resize(size, Image.Resampling.LANCZOS) if size != image.size else image
+    result = await recognize(grayscale, language)
     scale_x, scale_y = image.width / size[0], image.height / size[1]
     blocks = []
     for line in result.lines:
         groups = []
         for word in line.words:
             rect = word.bounding_rect
-            box = (max(0, floor(rect.x * scale_x)), max(0, floor(rect.y * scale_y)),
+            box = (max(0, floor(rect.x * scale_x)), top + max(0, floor(rect.y * scale_y)),
                    min(image.width, ceil((rect.x + rect.width) * scale_x)),
-                   min(image.height, ceil((rect.y + rect.height) * scale_y)))
+                   top + min(image.height, ceil((rect.y + rect.height) * scale_y)))
             if not word.text.strip() or box[0] >= box[2] or box[1] >= box[3]:
                 continue
             if not groups:
@@ -226,6 +225,49 @@ def screenshot_blocks(image, language):
             text = line.text.strip() if len(groups) == 1 else " ".join(word for word, _ in group)
             if text:
                 blocks.append(TextBlock(text, bounds, words))
+    return blocks
+
+
+def unrecovered_bands(image, blocks):
+    # Horizontal contrast picks up letter strokes without treating a horizontal rule as a line of text.
+    pixels = np.asarray(image, dtype=np.int16)
+    edges = np.abs(np.diff(pixels, axis=1)) >= 30
+    rows = np.flatnonzero(edges.sum(axis=1) >= 4)
+    if not rows.size:
+        return
+    for block in blocks:
+        left, top, right, bottom = block.bounds
+        edges[max(0, top - 2):bottom + 2, max(0, left - 2):right + 2] = False
+    for band in np.split(rows, np.flatnonzero(np.diff(rows) > 4) + 1):
+        top, bottom = int(band[0]), int(band[-1]) + 1
+        height = bottom - top
+        if 6 <= height <= max(96, image.height // 4) and edges[top:bottom].sum() >= max(16, 2 * height):
+            yield top, bottom
+
+
+def overlaps(first, second):
+    return (first[0] < second[2] and second[0] < first[2]
+            and first[1] < second[3] and second[1] < first[3])
+
+
+async def recognize_screenshot(image, language):
+    blocks = await screenshot_ocr(image, language)
+    # Limit the extra OCR on dense screenshots or busy backgrounds.
+    for top, bottom in list(unrecovered_bands(image, blocks))[:24]:
+        padding = max(4, (bottom - top) // 4)
+        start, end = max(0, top - padding), min(image.height, bottom + padding)
+        candidates = await screenshot_ocr(image.crop((0, start, image.width, end)), language, start)
+        for candidate in candidates:
+            center = (candidate.bounds[1] + candidate.bounds[3]) // 2
+            if (top <= center < bottom and any(char.isalnum() for char in candidate.text)
+                    and not any(overlaps(candidate.bounds, block.bounds) for block in blocks)):
+                index = next((i for i, block in enumerate(blocks) if block.bounds[1] > center), len(blocks))
+                blocks.insert(index, candidate)
+    return blocks
+
+
+def screenshot_blocks(image, language):
+    blocks = asyncio.run(recognize_screenshot(image.convert("L"), language))
     if not blocks:
         raise CaptureError("截图里没有识别到文字。请重新框选，或检查 OCR 语言。")
     if sum(len(block.text) for block in blocks) > TEXT_LIMIT:

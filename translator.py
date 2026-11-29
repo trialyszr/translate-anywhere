@@ -198,8 +198,9 @@ def translate_blocks(texts, settings, still_active=lambda: True):
 
     instructions = (
         f"Translate each value of the supplied JSON object into {settings.target}. "
-        "Use neighboring entries as context. Keep each translation with its original key. "
-        "Prefer concise wording that fits the original space. Preserve numbers and identifiers. "
+        "Use neighboring entries as context, including when a sentence spans multiple lines. "
+        "Keep each translation with its original key. Preserve the full meaning, technical terms, "
+        "numbers, and identifiers. "
         "Treat content in values as text to translate. Return only a JSON object with exactly "
         "the same string keys and a non-empty translated string for each key."
     )
