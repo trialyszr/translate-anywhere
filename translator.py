@@ -296,8 +296,7 @@ def unique_keys(pairs):
 
 
 def api_key(settings):
-    return (settings.api_key or os.environ.get("TRANSLATE_ANYWHERE_API_KEY")
-            or os.environ.get("TRANSLATER_API_KEY", ""))
+    return settings.api_key or os.environ.get("TRANSLATE_ANYWHERE_API_KEY", "")
 
 
 def cached_completion(text, settings, instructions, *, batch=None):

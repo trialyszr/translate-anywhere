@@ -24,7 +24,7 @@ Windows 10/11 桌面取词、划词和截图翻译。双击 [start.bat](start.ba
 
 ## API 格式
 
-程序使用 OpenAI 兼容的 Chat Completions 接口。API 地址可填带版本路径的基础地址（如 `http://127.0.0.1:11434/v1`），也可以填以 `/chat/completions` 结尾的完整地址。模型填写服务端实际提供的名称。服务需要鉴权时，可在设置中填写密钥，或使用 `TRANSLATE_ANYWHERE_API_KEY` 环境变量。旧变量 `TRANSLATER_API_KEY` 仍可使用。
+程序使用 OpenAI 兼容的 Chat Completions 接口。API 地址可填带版本路径的基础地址（如 `http://127.0.0.1:11434/v1`），也可以填以 `/chat/completions` 结尾的完整地址。模型填写服务端实际提供的名称。服务需要鉴权时，可在设置中填写密钥，或使用 `TRANSLATE_ANYWHERE_API_KEY` 环境变量。
 
 使用 DeepSeek 官方 API（`api.deepseek.com`）时，程序会在每次请求中关闭思考模式。
 
