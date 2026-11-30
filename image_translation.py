@@ -69,6 +69,43 @@ def protect_block_rules(pixels, bounds, structure):
     structure[area] |= (strokes & adjacent) | solid
 
 
+def find_underline(pixels, bounds):
+    left, top, right, bottom = bounds
+    height = bottom - top
+    tolerance = max(2, height // 4)
+    min_length = max(7, height, (right - left) * 3 // 4)
+    x0 = max(0, left - tolerance - 2)
+    x1 = min(pixels.shape[1], right + tolerance + 2)
+    y0 = max(top, bottom - max(2, height // 3))
+    y1 = min(pixels.shape[0], bottom + tolerance + 1)
+    if x1 - x0 < min_length:
+        return None
+
+    patch = pixels[y0:y1, x0:x1].astype(np.int16)
+    background = np.median(pixels[top:y1, x0:x1].reshape(-1, 3), axis=0)
+    foreground = (np.max(np.abs(patch - background), axis=2) >= 16).astype(np.uint8)
+    strokes = horizontal_strokes(foreground, min_length)
+    _, _, components, _ = cv2.connectedComponentsWithStats(strokes, connectivity=8)
+    candidates = []
+    for x, y, width, thickness, _ in components[1:]:
+        start, end = x0 + int(x), x0 + int(x + width)
+        # Separators usually extend past the endpoints of the text they sit near.
+        if abs(start - left) > tolerance or abs(end - right) > tolerance:
+            continue
+        if thickness > max(2, height // 5):
+            continue
+        line_top = y0 + int(y)
+        line_bottom = line_top + int(thickness)
+        line = pixels[line_top:line_bottom, start:end]
+        color = tuple(int(channel) for channel in np.median(line.reshape(-1, 3), axis=0))
+        alignment = abs(start - left) + abs(end - right)
+        candidates.append((alignment, abs(line_top - bottom), (start, line_top, end, line_bottom), color))
+    if candidates:
+        _, _, box, color = min(candidates)
+        return box, color
+    return None
+
+
 def word_mask(pixels, bounds):
     x0, y0, x1, y1 = bounds
     height, width = pixels.shape[:2]
@@ -146,7 +183,29 @@ def wrap_text(text, font, width, max_lines):
     return lines
 
 
-def render_block(text, size, color):
+def draw_underlined(layer, lines, font, color, spacing, underline):
+    draw = ImageDraw.Draw(layer)
+    thickness, line_color = underline
+    gap = 1
+    boxes = [draw.textbbox((0, 0), line, font=font) for line in lines]
+    total_height = sum(y1 - y0 + gap + thickness for _, y0, _, y1 in boxes) + spacing * (len(lines) - 1)
+    if total_height > layer.height or any(x1 - x0 > layer.width for x0, _, x1, _ in boxes):
+        return False
+
+    y = (layer.height - total_height) // 2
+    for line, (x0, y0, _, y1) in zip(lines, boxes):
+        height = y1 - y0
+        draw.text((-x0, y - y0), line, fill=(*color, 255), font=font)
+        ink = layer.crop((0, y, layer.width, y + height)).getbbox()
+        if ink:
+            left, _, right, bottom = ink
+            rule_top = y + bottom + gap
+            draw.rectangle((left, rule_top, right - 1, rule_top + thickness - 1), fill=(*line_color, 255))
+        y += height + gap + thickness + spacing
+    return True
+
+
+def render_block(text, size, color, underline=None):
     width, height = size
     layer = Image.new("RGBA", size)
     draw = ImageDraw.Draw(layer)
@@ -157,6 +216,10 @@ def render_block(text, size, color):
         spacing = max(1, points // 8)
         lines = wrap_text(text, font, width, max(1, height // max(1, points - spacing)))
         if not lines:
+            continue
+        if underline is not None:
+            if draw_underlined(layer, lines, font, color, spacing, underline):
+                return layer
             continue
         layout = "\n".join(lines)
         x0, y0, x1, y1 = draw.multiline_textbbox((0, 0), layout, font=font, spacing=spacing)
@@ -172,6 +235,7 @@ def compose_translation(image, blocks, translations):
     mask = np.zeros(pixels.shape[:2], np.uint8)
     structure = np.zeros_like(mask)
     layers = []
+    underlines = []
     for block, translation in zip(blocks, translations, strict=True):
         if translation == block.text:
             continue
@@ -180,10 +244,18 @@ def compose_translation(image, blocks, translations):
             continue
         color = tuple(int(channel) for channel in np.median([word[2] for word in words], axis=0))
         left, top, right, bottom = block.bounds
-        layer = render_block(translation, (right - left, bottom - top), color)
+        underline = find_underline(pixels, block.bounds)
+        style = None
+        if underline is not None:
+            line_bounds, line_color = underline
+            bottom = max(bottom, line_bounds[3])
+            style = (line_bounds[3] - line_bounds[1], line_color)
+        layer = render_block(translation, (right - left, bottom - top), color, style)
         if layer is None:
             continue
-        layers.append((layer, block.bounds))
+        layers.append((layer, (left, top, right, bottom)))
+        if underline is not None:
+            underlines.append(line_bounds)
         protect_block_rules(pixels, block.bounds, structure)
         for (x0, y0, x1, y1), (ink, protected, _) in zip(block.words, words):
             mask[y0:y1, x0:x1] |= ink
@@ -191,6 +263,10 @@ def compose_translation(image, blocks, translations):
     if not layers:
         return image.copy()
 
+    for left, top, right, bottom in underlines:
+        # A detected underline can also be present in the rule protection mask.
+        mask[top:bottom, left:right] = 1
+        structure[top:bottom, left:right] = 0
     mask[structure != 0] = 0
     # Hide the rules from inpainting so their color does not bleed into erased text.
     repaired = cv2.inpaint(pixels, mask | structure, INPAINT_RADIUS, cv2.INPAINT_TELEA)
