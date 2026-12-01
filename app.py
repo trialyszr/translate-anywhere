@@ -1,5 +1,6 @@
 """Windows desktop word and selection translator."""
 
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 import queue
 import threading
@@ -7,11 +8,10 @@ from time import monotonic
 import tkinter as tk
 
 import windows
-from capture import CaptureError, Target, capture, ocr_languages, screenshot_blocks
+from capture import CaptureError, SelectionReader, Target, capture, ocr_languages, screenshot_blocks
 from image_translation import compose_translation
 from screenshot import ScreenPicker
-from shortcuts import hover_modifiers
-from translator import Settings, TranslationError, translate, translate_blocks
+from translator import TEXT_LIMIT, Settings, TranslationError, translate, translate_blocks
 from tray import Tray
 from ui import Popup, SettingsView
 
@@ -20,8 +20,11 @@ HOVER_DELAY = 0.48
 HOVER_RADIUS = 5
 DRAG_RADIUS = 9
 PENDING_RESULT_RADIUS = 55
-TITLES = {"hover": "取词翻译", "selection": "划词翻译", "clipboard": "剪贴板翻译", "screenshot": "截图翻译"}
-CAPTURE_MODES = {"hover_enabled": ("hover", "取词"), "selection": ("selection", "划词")}
+SELECTION_INTERVAL = 0.25
+SELECTION_INPUT_DELAY = 0.08
+SELECTION_EDIT_KEYS = (0x08, 0x09, 0x0D, 0x1B, *range(0x21, 0x29), 0x2E, ord("A"), ord("X"), ord("V"))
+TITLES = {"hover": "取词翻译", "selection": "选中文本翻译", "clipboard": "剪贴板翻译", "screenshot": "截图翻译"}
+CAPTURE_MODES = {"hover_enabled": ("hover", "取词"), "selection": ("selection", "选中文本翻译")}
 
 
 def distance(first, second):
@@ -31,8 +34,9 @@ def distance(first, second):
 class Worker:
     """Allow one running job and replace an older job that is still queued."""
 
-    def __init__(self):
+    def __init__(self, context=nullcontext):
         self.jobs = queue.Queue(maxsize=1)
+        self.context = context
         threading.Thread(target=self.run, daemon=True).start()
 
     def submit(self, work):
@@ -43,8 +47,9 @@ class Worker:
         self.jobs.put_nowait(work)
 
     def run(self):
-        while True:
-            self.jobs.get()()
+        with self.context():
+            while True:
+                self.jobs.get()()
 
 
 @dataclass(frozen=True)
@@ -65,6 +70,8 @@ class App:
         self.events = queue.SimpleQueue()
         self.capture_worker = Worker()
         self.translation_worker = Worker()
+        self.selection_reader = SelectionReader()
+        self.selection_worker = Worker(self.selection_reader.context)
         self.active = None
         self.waiting_for_translation = False
         self.screen_picker = None
@@ -72,8 +79,14 @@ class App:
         self.left_down = windows.key_down(windows.VK_LEFT)
         self.dismiss_down = False
         self.drag = None
-        self.pending_drag = None
         self.dragged = False
+        self.selected = None
+        self.selection_click = None
+        self.selection_due = 0
+        self.selection_checking = False
+        self.selection_revision = 0
+        self.selection_keys_down = False
+        self.recheck_clipboard_selection = False
         self.stationary = None
         self.stationary_since = 0
         self.hover_attempted = False
@@ -85,7 +98,7 @@ class App:
             error = "无法读取已保存的设置，请重新填写后保存。"
         self.settings_load_failed = bool(error)
         self.dismiss_shortcut = self.settings.dismissal()
-        self.hover_modifiers = hover_modifiers(self.settings.hover_modifier)
+        self.hover_shortcut = self.settings.hover_shortcut()
         self.hotkey = windows.GlobalHotkeys(lambda action: self.events.put(("hotkey", action)))
         bindings = self.settings.global_shortcuts()
         try:
@@ -133,8 +146,15 @@ class App:
     def dismiss(self):
         self.active = None
         self.waiting_for_translation = False
-        self.pending_drag = None
         self.popup.hide()
+
+    def reset_selection_input(self):
+        self.selection_revision += 1
+        self.drag = None
+        self.dragged = False
+        self.selection_click = None
+        self.selection_keys_down = False
+        self.recheck_clipboard_selection = False
 
     def save(self):
         recorder = self.view.shortcut_recorder
@@ -153,17 +173,20 @@ class App:
         if rejected:
             self.view.status.set("以下快捷键已被占用或由系统保留：" + "、".join(rejected) + "。")
             return
-        self.dismiss()
+        selection_enabled = settings.selection and settings.api_url and settings.model
+        if not (selection_enabled and self.active and self.active.mode == "selection"):
+            self.dismiss()
         self.settings = settings
         self.settings_load_failed = False
         self.dismiss_shortcut = settings.dismissal()
-        self.hover_modifiers = hover_modifiers(settings.hover_modifier)
+        self.hover_shortcut = settings.hover_shortcut()
         self.dismiss_down = (windows.modifiers_down() == self.dismiss_shortcut.modifiers
                              and windows.key_down(self.dismiss_shortcut.key))
         self.hotkey_conflicts = conflicts
         self.view.update_shortcut_hints(bindings, conflicts)
-        self.drag = None
-        self.dragged = False
+        self.reset_selection_input()
+        if not selection_enabled:
+            self.selected = None
         self.tray.update_settings(settings)
         self.reset_hover()
         self.view.status.set("设置已保存。")
@@ -190,9 +213,9 @@ class App:
         if mode == "hover":
             self.reset_hover()
         else:
-            self.drag = None
-            self.pending_drag = None
-            self.dragged = False
+            self.reset_selection_input()
+            if not enabled:
+                self.selected = None
         self.view.values[option].set(enabled)
         self.tray.update_settings(settings)
         self.view.status.set(f"{label}已{'开启' if enabled else '关闭'}。")
@@ -211,6 +234,7 @@ class App:
     def clipboard(self):
         if self.screenshot_timer or self.screen_picker:
             return
+        self.reset_selection_input()
         self.dismiss()
         point = windows.cursor()
         if point is None:
@@ -234,7 +258,7 @@ class App:
             self.view.status.set("请先配置翻译 API，再使用截图翻译。")
             return
         self.dismiss()
-        self.drag = None
+        self.reset_selection_input()
         self.reset_hover()
         # Give the tray menu and any previous result time to clear from the screen.
         self.screenshot_timer = self.root.after(80, self.open_screen_picker)
@@ -306,10 +330,6 @@ class App:
         self.translation_worker.submit(work)
 
     def begin_capture(self, mode, target):
-        self.read_capture(mode, target, lambda request: capture(
-            target, request.settings, self.hwnd, lambda: request is self.active))
-
-    def read_capture(self, mode, target, reader):
         self.dismiss()
         request = Request(mode, target, self.settings)
         self.active = request
@@ -318,7 +338,7 @@ class App:
             if request is not self.active:
                 return
             try:
-                text, error = reader(request), ""
+                text, error = capture(target, request.settings), ""
             except CaptureError as failure:
                 text, error = "", str(failure)
             except Exception:
@@ -356,15 +376,17 @@ class App:
                 request, text, error = values
                 if request is not self.active:
                     continue
-                if error or (not text and request.mode == "selection"):
-                    clipboard = self.settings.global_shortcuts()["clipboard"].label
-                    retry = ("可手动复制，再使用设置中的「翻译剪贴板」。" if "clipboard" in self.hotkey_conflicts
-                             else f"可手动复制，再按 {clipboard} 翻译。")
-                    self.popup.present(request.target.point, TITLES[request.mode], text=(
-                        error or ("当前控件未返回可复制的选区。" + retry)
-                    ))
+                if error:
+                    self.popup.present(request.target.point, TITLES[request.mode], text=error)
                 elif text:
                     self.request_translation(request, text)
+            elif event == "selection_checked":
+                revision, selection, error = values
+                self.selection_checking = False
+                if revision == self.selection_revision:
+                    if error:
+                        self.view.status.set(error)
+                    self.apply_selection(selection)
             elif event == "translated":
                 request, text, answer, error = values
                 if request is None:
@@ -386,18 +408,95 @@ class App:
         self.stationary = None
         self.hover_attempted = False
 
+    def apply_selection(self, selection):
+        if selection is None:
+            return
+        if not selection.text:
+            self.selected = None
+            if self.active and self.active.mode == "selection":
+                self.dismiss()
+                self.reset_hover()
+            return
+        previous = self.selected
+        self.selected = selection
+        if previous and previous.target.window == selection.target.window and previous.text == selection.text:
+            return
+        replacing = self.active and self.active.mode == "selection" and self.popup.bounds
+        if not replacing:
+            self.dismiss()
+        self.waiting_for_translation = False
+        self.reset_hover()
+        request = Request("selection", selection.target, self.settings)
+        self.active = request
+        if len(selection.text) > TEXT_LIMIT:
+            self.popup.present(selection.target.point, TITLES["selection"],
+                               text=f"选中文字超过 {TEXT_LIMIT} 字，请缩小选区。")
+        else:
+            if replacing:
+                self.popup.present(selection.target.point, TITLES["selection"], selection.text, "正在翻译…")
+            self.request_translation(request, selection.text)
+
+    def check_selection(self, point):
+        if (not self.settings.selection or not self.settings.api_url or not self.settings.model
+                or self.view.shortcut_recorder is not None or self.screenshot_timer or self.screen_picker
+                or (self.active and self.active.mode == "screenshot")):
+            return
+        now = monotonic()
+        keys_down = bool(self.selected and self.selected.uses_clipboard
+                         and any(windows.key_down(key) for key in SELECTION_EDIT_KEYS))
+        if self.selection_keys_down and not keys_down:
+            self.recheck_clipboard_selection = True
+            self.selection_due = now + SELECTION_INPUT_DELAY
+        self.selection_keys_down = keys_down
+        if self.selection_checking or self.left_down or keys_down or now < self.selection_due:
+            return
+        self.selection_due = now + SELECTION_INTERVAL
+        window = windows.foreground_window()
+        target = Target(point, window) if window and window not in (self.hwnd, self.popup.hwnd) else None
+        click, dragged = self.selection_click or (None, False)
+        if click is not None and window == click.window:
+            target = click
+        else:
+            dragged = False
+        recheck = (click is not None and target is click) or self.recheck_clipboard_selection
+        self.selection_click = None
+        self.recheck_clipboard_selection = False
+        if target is None and self.selected is None:
+            return
+
+        self.selection_checking = True
+        revision = self.selection_revision
+
+        def is_current():
+            return self.running and revision == self.selection_revision
+
+        def work():
+            selection, error = None, ""
+            if is_current():
+                try:
+                    selection = self.selection_reader.update(target, dragged, recheck, self.hwnd, is_current)
+                except CaptureError as failure:
+                    error = str(failure)
+                except Exception:
+                    error = "读取选中文字失败。"
+            self.events.put(("selection_checked", revision, selection, error))
+
+        self.selection_worker.submit(work)
+
     def update_gestures(self, point):
         left_down = windows.key_down(windows.VK_LEFT)
         modifiers = windows.modifiers_down()
         dismiss_down = modifiers == self.dismiss_shortcut.modifiers and windows.key_down(self.dismiss_shortcut.key)
-        if self.view.shortcut_recorder is not None:
+        recorder = self.view.shortcut_recorder
+        if recorder is not None:
+            recorder.poll_mouse_buttons()
             self.left_down = left_down
             self.dismiss_down = dismiss_down
             return
         if dismiss_down and not self.dismiss_down:
             if self.screenshot_timer or self.screen_picker:
                 self.cancel_screenshot()
-            elif self.active is not None:
+            elif self.active is not None and self.active.mode != "selection":
                 self.dismiss()
                 self.hover_attempted = True
         self.dismiss_down = dismiss_down
@@ -406,23 +505,23 @@ class App:
         if self.screenshot_timer or self.screen_picker:
             return
         screenshot = self.active is not None and self.active.mode == "screenshot"
+        selection = self.active is not None and self.active.mode == "selection"
         if screenshot and not self.popup.bounds:
             return
         if self.popup.bounds:
-            if not screenshot and not self.popup.near(point):
+            if not screenshot and not selection and not self.popup.near(point):
                 self.dismiss()
-            elif windows.window_at(point) == self.popup.hwnd:
+            elif self.drag is None and windows.window_at(point) == self.popup.hwnd:
                 self.reset_hover()
-                if not left_down:
-                    self.drag = None
                 return
 
         if button_changed and left_down:
-            self.dismiss()
+            if not selection:
+                self.dismiss()
             self.reset_hover()
+            self.reset_selection_input()
             hwnd = windows.window_at(point)
             self.drag = Target(point, hwnd) if self.settings.selection and hwnd and hwnd != self.hwnd else None
-            self.dragged = False
         if self.drag and distance(self.drag.point, point) >= DRAG_RADIUS:
             self.dragged = True
         if left_down:
@@ -430,13 +529,12 @@ class App:
         if self.drag:
             start = self.drag
             self.drag = None
-            if self.dragged and windows.window_at(point) == start.window:
+            if windows.window_at(point) == start.window or windows.foreground_window() == start.window:
                 target = Target(point, start.window, start.point)
-                self.pending_drag = target
-                self.hover_attempted = True
-                self.stationary = point
-                self.root.after(100, self.finish_drag, target)
-                return
+                self.selection_click = (target, self.dragged)
+                self.selection_due = monotonic() + SELECTION_INPUT_DELAY
+        if selection or self.selection_click is not None:
+            return
         if self.waiting_for_translation:
             if distance(self.active.target.point, point) <= PENDING_RESULT_RADIUS:
                 return
@@ -446,9 +544,12 @@ class App:
         if (self.active and self.active.mode == "hover"
                 and distance(self.active.target.point, point) > HOVER_RADIUS):
             self.dismiss()
-        if self.settings.hover == "alt" and modifiers & self.hover_modifiers != self.hover_modifiers:
-            self.reset_hover()
-            return
+        if self.settings.hover == "alt":
+            shortcut = self.hover_shortcut
+            if (modifiers & shortcut.modifiers != shortcut.modifiers
+                    or (shortcut.mouse_button is not None and not windows.key_down(shortcut.mouse_button))):
+                self.reset_hover()
+                return
         if self.stationary is None or distance(self.stationary, point) > HOVER_RADIUS:
             self.stationary, self.stationary_since = point, monotonic()
             self.hover_attempted = False
@@ -458,20 +559,13 @@ class App:
             if hwnd and hwnd != self.hwnd:
                 self.begin_capture("hover", Target(point, hwnd))
 
-    def finish_drag(self, target):
-        if target is not self.pending_drag:
-            return
-        self.pending_drag = None
-        if (self.settings.api_url and self.settings.selection and not self.left_down
-                and windows.foreground_window() == target.window):
-            self.begin_capture("selection", target)
-
     def poll(self):
         if self.instance and self.instance.settings_requested():
             self.show_settings()
         point = windows.cursor()
         if point is not None:
             self.update_gestures(point)
+            self.check_selection(point)
         self.process_events()
         if self.running:
             self.root.after(POLL_MS, self.poll)

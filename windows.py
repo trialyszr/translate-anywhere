@@ -58,6 +58,7 @@ get_cursor = declare(user32, "GetCursorPos", W.BOOL, C.POINTER(W.POINT))
 get_ancestor = declare(user32, "GetAncestor", W.HWND, W.HWND, W.UINT)
 window_from_point = declare(user32, "WindowFromPoint", W.HWND, W.POINT)
 foreground_window = declare(user32, "GetForegroundWindow", W.HWND)
+is_window = declare(user32, "IsWindow", W.BOOL, W.HWND)
 _window_thread = declare(user32, "GetWindowThreadProcessId", W.DWORD, W.HWND, C.POINTER(W.DWORD))
 _send_input = declare(user32, "SendInput", W.UINT, W.UINT, C.POINTER(Input), C.c_int)
 key_state = declare(user32, "GetAsyncKeyState", W.SHORT, C.c_int)
@@ -186,15 +187,14 @@ def password_edit_at(point):
     return is_classic_edit(hwnd) and bool(_get_style(hwnd, -16) & 0x20)  # ES_PASSWORD
 
 
-def classic_edit_selection(start, end, text_limit):
-    hwnd = control_at(end)
-    if not hwnd or hwnd != control_at(start):
+def classic_edit_selection(hwnd, text_limit):
+    if not is_window(hwnd):
         return ""
     if not is_classic_edit(hwnd) or _get_style(hwnd, -16) & 0x20:  # ES_PASSWORD
-        return ""
+        return None
     result = _edit_message(hwnd, 0x00B0)  # EM_GETSEL
     if result is None or (result & 0xFFFFFFFF) == 0xFFFFFFFF:
-        return ""
+        return None
     first, last = result & 0xFFFF, (result >> 16) & 0xFFFF
     if last <= first:
         return ""
@@ -203,7 +203,7 @@ def classic_edit_selection(start, end, text_limit):
     buffer = C.create_unicode_buffer(count + 1)
     copied = _edit_message(hwnd, 0x000D, count + 1, C.addressof(buffer))  # WM_GETTEXT
     if copied is None or copied < first:
-        return ""
+        return None
     return C.string_at(C.addressof(buffer) + 2 * first, 2 * (copied - first)).decode(
         "utf-16-le", errors="ignore").strip()
 

@@ -2,9 +2,9 @@
 
 import asyncio
 from dataclasses import dataclass
+from functools import partial
 from math import ceil, floor
 import os
-from time import sleep
 import unicodedata
 
 import numpy as np
@@ -18,8 +18,8 @@ from winrt.windows.media.ocr import OcrEngine
 from clipboard import ClipboardError, copy_selection
 from image_translation import TextBlock
 from translator import TEXT_LIMIT
-from windows import (classic_edit_selection, foreground_window, monitor_rect, password_edit_at,
-                     root_window, window_at, window_process)
+from windows import (classic_edit_selection, control_at, foreground_window, is_window, monitor_rect,
+                     password_edit_at, root_window, window_at, window_process)
 
 
 class CaptureError(Exception):
@@ -35,6 +35,13 @@ class Target:
     point: tuple[int, int]
     window: int
     start: tuple[int, int] | None = None
+
+
+@dataclass(frozen=True)
+class Selection:
+    target: Target
+    text: str
+    uses_clipboard: bool = False
 
 
 def ocr_languages():
@@ -95,69 +102,128 @@ def accessible_word(controls, point):
     return ""
 
 
-def accessible_selection(controls, target):
+def text_pattern_selection(pattern, target=None):
+    selections = []
+    for text_range in pattern.GetSelection():
+        text = text_range.GetText(TEXT_LIMIT + 1).strip()
+        if text and (target is None or any(nearby(rect, target.start, target.point)
+                                           for rect in text_range.GetBoundingRectangles())):
+            selections.append(text)
+    return "\n".join(selections)
+
+
+def selection_provider(controls, target=None):
     for control in controls:
         try:
             pattern = control.GetPattern(automation.PatternId.TextPattern)
-            if pattern is None:
-                continue
-            selections = []
-            for text_range in pattern.GetSelection():
-                value = text_range.GetText(TEXT_LIMIT + 1).strip()
-                if value and any(nearby(rect, target.start, target.point)
-                                 for rect in text_range.GetBoundingRectangles()):
-                    selections.append(value)
-            if selections:
-                return "\n".join(selections)
+            if pattern is not None:
+                text = text_pattern_selection(pattern, target)
+                if text:
+                    return text, partial(text_pattern_selection, pattern)
         except COMError:
             # One provider disappearing should not prevent another from reading the selection.
             continue
-    return ""
+    return None
 
 
-def selection_from_accessibility(target):
-    controls = []
-    for point in (target.point, target.start):
-        try:
+def find_selection(target):
+    if target.start is not None:
+        controls = []
+        for point in dict.fromkeys((target.point, target.start)):
             if window_at(point) == target.window:
-                controls.extend(ancestors(automation.ControlFromPoint(*point)))
-        except COMError:
-            continue
-    text = accessible_selection(controls, target)
-    if text or foreground_window() != target.window:
-        return text
+                try:
+                    controls.extend(ancestors(automation.ControlFromPoint(*point)))
+                except COMError:
+                    continue
+        result = selection_provider(controls, target)
+        if result is not None:
+            return result
+        hwnd = control_at(target.point)
+        if hwnd and hwnd == control_at(target.start) and root_window(hwnd) == target.window:
+            read = partial(classic_edit_selection, hwnd, TEXT_LIMIT)
+            text = read()
+            if text:
+                return text, read
 
     focused = list(ancestors(automation.GetFocusedControl()))
     source_process = window_process(target.window)
-    if any(root_window(control.NativeWindowHandle) == target.window or
-           control.ProcessId == source_process for control in focused):
-        return accessible_selection(focused, target)
-    return ""
+    if not any(root_window(control.NativeWindowHandle) == target.window or
+               control.ProcessId == source_process for control in focused):
+        return None
+    result = selection_provider(focused)
+    if result is not None:
+        return result
+    for control in focused:
+        hwnd = control.NativeWindowHandle
+        if hwnd and root_window(hwnd) == target.window:
+            read = partial(classic_edit_selection, hwnd, TEXT_LIMIT)
+            text = read()
+            if text:
+                return text, read
+    return None
 
 
-def selection_text(target, clipboard_window, still_active):
-    if password_edit_at(target.point) or password_edit_at(target.start):
-        return ""
-    try:
-        with automation.UIAutomationInitializerInThread():
-            text = selection_from_accessibility(target)
-            if not text and clipboard_window and still_active() and foreground_window() == target.window:
-                sleep(0.06)
-                if still_active() and foreground_window() == target.window:
-                    text = selection_from_accessibility(target)
-    except PasswordField:
-        return ""
-    except COMError:
-        text = ""
+class SelectionReader:
+    """Keep the source provider on the background thread that created it."""
 
-    if not text and still_active() and window_at(target.point) == target.window:
-        text = classic_edit_selection(target.start, target.point, TEXT_LIMIT)
-    if not text and clipboard_window and still_active():
-        try:
-            text = copy_selection(target.window, clipboard_window, still_active, TEXT_LIMIT)
-        except ClipboardError as error:
-            raise CaptureError(str(error)) from error
-    return text
+    context = automation.UIAutomationInitializerInThread
+
+    def __init__(self):
+        self.target = None
+        self.read_source = None
+
+    def update(self, target, allow_copy, recheck_clipboard, clipboard_window, is_current):
+        if target is not None and foreground_window() != target.window:
+            target = None
+        if target is not None:
+            try:
+                if target.start is not None and any(password_edit_at(point) for point in (target.start, target.point)):
+                    raise PasswordField
+                result = find_selection(target)
+                if result is not None and is_current() and foreground_window() == target.window:
+                    text, self.read_source = result
+                    self.target = target
+                    return Selection(target, text)
+            except PasswordField:
+                allow_copy = recheck_clipboard = False
+            except COMError:
+                pass
+
+        clipboard_source = (self.target is not None and self.read_source is None
+                            and target is not None and self.target.window == target.window)
+        if target is not None and (allow_copy or (clipboard_source and recheck_clipboard)):
+            try:
+                text = copy_selection(target.window, clipboard_window, is_current, TEXT_LIMIT)
+            except ClipboardError as error:
+                raise CaptureError(str(error)) from error
+            if text and is_current():
+                self.target = target
+                self.read_source = None
+                return Selection(target, text, uses_clipboard=True)
+            if text == "" and clipboard_source:
+                return self.read_existing(is_current, clipboard_empty=True)
+
+        return self.read_existing(is_current)
+
+    def read_existing(self, is_current, *, clipboard_empty=False):
+        target = self.target
+        if target is None or not is_current():
+            return None
+        if clipboard_empty or not is_window(target.window):
+            text = ""
+        elif self.read_source is None:
+            return None
+        else:
+            try:
+                text = self.read_source()
+            except COMError as error:
+                # The provider can disappear when its document or control is replaced.
+                text = "" if error.hresult & 0xFFFFFFFF == 0x80040201 else None
+        if text is None or not is_current():
+            return None
+        if not text:
+            self.target = self.read_source = None
+        return Selection(target, text)
 
 
 async def recognize(image, language):
@@ -275,16 +341,8 @@ def screenshot_blocks(image, language):
     return blocks
 
 
-def capture(target, settings, clipboard_window=None, still_active=lambda: True):
+def capture(target, settings):
     point = target.point
-    if target.start is not None:
-        if window_at(point) != target.window and foreground_window() != target.window:
-            return ""
-        text = selection_text(target, clipboard_window, still_active)
-        if len(text) > TEXT_LIMIT:
-            raise CaptureError(f"选中文字超过 {TEXT_LIMIT} 字，请缩小选区。")
-        return text
-
     if window_at(point) != target.window:
         return ""
     try:

@@ -117,23 +117,24 @@ def restore_formats(formats):
 
 
 def copy_selection(window, clipboard_window, still_active, limit):
+    """Return copied text, an empty selection, or None if the check could not finish."""
     def can_copy():
         return (still_active() and windows.foreground_window() == window
                 and not any(windows.key_down(key) for key in MODIFIERS_OR_BUTTONS))
 
     if not can_copy():
-        return ""
+        return None
     source_process = windows.window_process(window)
     if not source_process:
-        return ""
+        return None
     formats = {}
     try:
         with opened_clipboard(clipboard_window) as opened:
             if not opened or not duplicate_formats(formats):
-                return ""
+                return None
             before, old_owner = _sequence(), _owner()
         if not can_copy() or _sequence() != before or not windows.send_copy():
-            return ""
+            return None
 
         deadline = monotonic() + 0.65
         while monotonic() < deadline:
@@ -147,17 +148,18 @@ def copy_selection(window, clipboard_window, still_active, limit):
                         # A clipboard manager or another app can win the race.
                         owner_process = windows.window_process(owner) if owner else 0
                         if not owner_process:
-                            return ""
+                            return None
                         if owner_process != source_process:
                             source_image = windows.process_image(source_process)
                             if not source_image or windows.process_image(owner_process) != source_image:
-                                return ""
+                                return None
                         try:
                             text = unicode_text(limit)
                         finally:
                             restore_formats(formats)
-                        return text if still_active() and windows.foreground_window() == window else ""
+                        return text if still_active() and windows.foreground_window() == window else None
             sleep(0.02)
-        return ""
+        # Some controls ignore Copy when the caret is collapsed.
+        return "" if can_copy() and _sequence() == before and _owner() == old_owner else None
     finally:
         free_formats(formats)

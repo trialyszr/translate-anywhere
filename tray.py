@@ -39,7 +39,7 @@ class Tray:
             Menu.SEPARATOR,
             MenuItem("取词", lambda _icon, _item: post(("tray_toggle", "hover_enabled")),
                      checked=lambda _item: self.settings.hover_enabled),
-            MenuItem("划词", lambda _icon, _item: post(("tray_toggle", "selection")),
+            MenuItem("选中文本翻译", lambda _icon, _item: post(("tray_toggle", "selection")),
                      checked=lambda _item: self.settings.selection),
             MenuItem("截图翻译", lambda _icon, _item: post(("screenshot",))),
             Menu.SEPARATOR,

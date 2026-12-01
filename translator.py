@@ -8,13 +8,14 @@ import json
 import os
 from pathlib import Path
 from queue import SimpleQueue
+import re
 import textwrap
 from threading import Lock, Thread
 import urllib.error
 import urllib.parse
 import urllib.request
 
-from shortcuts import DEFAULT_SHORTCUTS, Shortcut, hover_modifiers
+from shortcuts import DEFAULT_SHORTCUTS, HoverShortcut, Shortcut
 from windows import decrypt_key, encrypt_key
 
 SETTINGS_PATH = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Translater" / "settings.json"
@@ -26,6 +27,11 @@ SCREENSHOT_BATCH_BLOCKS = 16
 SCREENSHOT_PARALLEL_BATCHES = 2
 SCREENSHOT_API_TIMEOUT = 40
 SCREENSHOT_SPLIT_LIMIT = 3
+PART_OF_SPEECH_PREFIX = r"(?:adj|adv|aux|art|conj|det|interj|num|pron|prep|n|v|vi|vt)\.[ \t]+(?=\S)"
+PART_OF_SPEECH = re.compile(rf"^{PART_OF_SPEECH_PREFIX}", re.IGNORECASE)
+INLINE_PART_OF_SPEECH = re.compile(
+    rf"[ \t]*[;；|｜][ \t]*(?={PART_OF_SPEECH_PREFIX})", re.IGNORECASE
+)
 
 translation_cache = OrderedDict()
 translation_cache_lock = Lock()
@@ -68,6 +74,12 @@ class Settings:
     def dismissal(self):
         return self.parse_shortcut(self.dismiss_hotkey, "取消 / 收起")
 
+    def hover_shortcut(self):
+        try:
+            return HoverShortcut.parse(self.hover_modifier)
+        except ValueError as error:
+            raise ValueError(f"悬停取词按键：{error}") from None
+
     @staticmethod
     def parse_shortcut(value, label, *, global_key=False):
         try:
@@ -83,10 +95,7 @@ class Settings:
         shortcuts = self.global_shortcuts()
         if len({*shortcuts.values(), self.dismissal()}) != 3:
             raise ValueError("截图、剪贴板和取消 / 收起快捷键不能重复。")
-        try:
-            hover_modifiers(self.hover_modifier)
-        except ValueError as error:
-            raise ValueError(f"悬停取词按键：{error}") from None
+        self.hover_shortcut()
         if self.api_url or self.model:
             completion_url(self.api_url)
             if not self.model:
@@ -153,6 +162,32 @@ class RejectRedirects(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def group_definitions(answer):
+    lines = answer.splitlines()
+    definitions = []
+    for line in lines:
+        if PART_OF_SPEECH.match(line):
+            definitions.extend(INLINE_PART_OF_SPEECH.split(line))
+        else:
+            definitions.append(line)
+
+    grouped = []
+    label_positions = {}
+    for line in definitions:
+        prefix = PART_OF_SPEECH.match(line)
+        if prefix is not None:
+            label = prefix.group().strip().lower()
+            if label in label_positions:
+                position = label_positions[label]
+                previous = grouped[position].rstrip()
+                separator = " " if previous.endswith((".", "。", ";", "；", "!", "！", "?", "？")) else "; "
+                grouped[position] = previous + separator + line[prefix.end():]
+                continue
+            label_positions[label] = len(grouped)
+        grouped.append(line)
+    return "\n".join(grouped) if grouped != lines else answer
+
+
 def translate(text, settings, *, annotate_pos=False, use_cache=True):
     if not settings.api_url or not settings.model:
         raise TranslationError("请先在设置中填写 API 地址和模型，保存后再试。")
@@ -169,8 +204,8 @@ def translate(text, settings, *, annotate_pos=False, use_cache=True):
             "source expression's part of speech using an English abbreviation "
             "(n., v., adj., adv., pron., prep., conj., interj., det., num., or art.). "
             "Use one space after the abbreviation, for example 'adj. 有趣的' when translating "
-            "'interesting' into Simplified Chinese. Use a separate line for each common part of "
-            "speech when there are multiple common meanings with different parts of speech. "
+            "'interesting' into Simplified Chinese. Use exactly one line and one label per "
+            "part of speech, separating multiple meanings of the same part of speech with semicolons. "
             "For sentences, passages, and fragments without a clear part of speech, translate "
             "naturally and omit the labels. Preserve paragraph breaks. Return plain text only."
         )
@@ -180,8 +215,10 @@ def translate(text, settings, *, annotate_pos=False, use_cache=True):
             "For longer text, preserve paragraphs. Return only the translation."
         )
     if use_cache:
-        return cached_completion(text, settings, instructions)
-    return chat_completion(text, settings, instructions)
+        answer = cached_completion(text, settings, instructions)
+    else:
+        answer = chat_completion(text, settings, instructions)
+    return group_definitions(answer) if annotate_pos else answer
 
 
 def translate_blocks(texts, settings, still_active=lambda: True):

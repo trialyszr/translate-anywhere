@@ -8,8 +8,8 @@ from tkinter import font, ttk
 from PIL import ImageTk
 
 import windows
-from shortcuts import DEFAULT_SHORTCUTS, KEY_MODIFIERS, MODIFIERS, Shortcut, modifier_label
-from translator import Settings
+from shortcuts import DEFAULT_SHORTCUTS, HOVER_MOUSE_BUTTONS, KEY_MODIFIERS, MODIFIERS, Shortcut, modifier_label
+from translator import PART_OF_SPEECH, Settings
 
 BACKGROUND = "#f4f6fa"
 INK = "#182638"
@@ -18,27 +18,25 @@ ACCENT = "#175bb5"
 BORDER = "#b8c8dc"
 FONT = "Microsoft YaHei UI"
 HEADWORD_FONT = "Georgia"
-HOVER_MODES = {"按住修饰键悬停": "alt", "直接悬停": "always"}
-PART_OF_SPEECH = re.compile(
-    r"^(?:adj|adv|aux|art|conj|det|interj|num|pron|prep|n|v|vi|vt)\.[ \t]+", re.IGNORECASE
-)
+HOVER_MODES = {"按住快捷键悬停": "alt", "直接悬停": "always"}
 CJK_TEXT = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
-SHORTCUT_HINT = "点击后直接按键。悬停取词可设为 Ctrl。"
+SHORTCUT_HINT = "点击后直接按键。悬停取词也可按住鼠标侧键录入。"
 # Tk reports these modifiers in the state of each Windows key event.
 TK_MODIFIER_MASKS = {"Shift": 0x0001, "Ctrl": 0x0004, "Alt": 0x20000}
 WIN_MODIFIER, WIN_KEYS = MODIFIERS["Win"]
 
 
 class ShortcutRecorder(ttk.Button):
-    def __init__(self, parent, value, hint, *, modifiers_only=False, global_key=False):
+    def __init__(self, parent, value, hint, *, hover=False, global_key=False):
         super().__init__(parent, textvariable=value, command=self.start)
         self.value = value
         self.hint = hint
-        self.modifiers_only = modifiers_only
+        self.hover = hover
         self.global_key = global_key
         self.recording = False
         self.held_modifiers = 0
         self.win_keys_down = set()
+        self.mouse_buttons_down = set()
         self.bind("<KeyPress>", self.press)
         self.bind("<KeyRelease>", self.release)
         self.bind("<FocusOut>", lambda _event: self.stop())
@@ -52,6 +50,8 @@ class ShortcutRecorder(ttk.Button):
         self.recording = True
         self.held_modifiers = 0
         self.win_keys_down.clear()
+        if self.hover:
+            self.mouse_buttons_down = {key for key in HOVER_MOUSE_BUTTONS.values() if windows.key_down(key)}
         self.configure(textvariable="", text="请按下快捷键…")
         self.hint.set(SHORTCUT_HINT)
 
@@ -60,6 +60,16 @@ class ShortcutRecorder(ttk.Button):
             self.recording = False
             self.configure(textvariable=self.value)
             self.hint.set(SHORTCUT_HINT)
+
+    def poll_mouse_buttons(self):
+        if not self.hover:
+            return
+        for label, key in HOVER_MOUSE_BUTTONS.items():
+            if not windows.key_down(key):
+                self.mouse_buttons_down.discard(key)
+            elif key not in self.mouse_buttons_down:
+                self.complete(label)
+                return
 
     def press(self, event):
         if not self.recording:
@@ -75,7 +85,7 @@ class ShortcutRecorder(ttk.Button):
         if modifier:
             self.held_modifiers = flags
             label = modifier_label(flags)
-            self.configure(text=label if self.modifiers_only else f"{label} + …")
+            self.configure(text=label if self.hover else f"{label} + …")
         else:
             self.record_key(key, flags)
         return "break"
@@ -84,15 +94,15 @@ class ShortcutRecorder(ttk.Button):
         if not self.recording:
             return
         self.win_keys_down.discard(event.keycode)
-        if self.modifiers_only and self.held_modifiers and event.keycode in KEY_MODIFIERS:
+        if self.hover and self.held_modifiers and event.keycode in KEY_MODIFIERS:
             self.complete(modifier_label(self.held_modifiers))
         return "break"
 
     def record_key(self, key, flags):
-        if self.modifiers_only:
+        if self.hover:
             self.held_modifiers = 0
-            self.configure(text="请按下修饰键…")
-            self.hint.set("悬停取词请只按 Ctrl、Alt、Shift 或 Win。")
+            self.configure(text="请按下快捷键…")
+            self.hint.set("悬停取词可使用 Ctrl、Alt、Shift、Win 或单个鼠标侧键。")
             return
         try:
             label = Shortcut.from_keys(key, flags, global_key=self.global_key).label
@@ -150,7 +160,7 @@ class SettingsView:
         toggles = ttk.Frame(input_box)
         toggles.grid(row=0, column=0, columnspan=2, sticky="w", pady=3)
         ttk.Checkbutton(toggles, text="开启取词", variable=self.values["hover_enabled"]).pack(side="left")
-        ttk.Checkbutton(toggles, text="开启划词", variable=self.values["selection"]).pack(side="left", padx=(18, 0))
+        ttk.Checkbutton(toggles, text="翻译选中文本", variable=self.values["selection"]).pack(side="left", padx=(18, 0))
         ttk.Label(input_box, text="取词方式").grid(row=1, column=0, sticky="w", padx=(0, 12), pady=3)
         ttk.Combobox(input_box, textvariable=self.hover_label, values=list(HOVER_MODES),
                      state="readonly", width=18).grid(row=1, column=1, sticky="w", pady=3)
@@ -167,7 +177,7 @@ class SettingsView:
                 ("悬停取词", "hover_modifier"), ("取消 / 收起", "dismiss_hotkey"))):
             ttk.Label(shortcut_page, text=label).grid(row=row, column=0, sticky="w", padx=(0, 12), pady=3)
             recorder = ShortcutRecorder(shortcut_page, self.values[name], shortcut_hint,
-                                        modifiers_only=name == "hover_modifier",
+                                        hover=name == "hover_modifier",
                                         global_key=name in {"screenshot_hotkey", "clipboard_hotkey"})
             recorder.grid(row=row, column=1, sticky="ew", pady=3)
             self.shortcut_inputs.append(recorder)

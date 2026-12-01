@@ -1,4 +1,4 @@
-"""Keyboard shortcut names and Windows virtual-key codes."""
+"""Shortcut names and Windows virtual-key codes."""
 
 from dataclasses import dataclass
 
@@ -13,6 +13,9 @@ MODIFIER_NAMES["control"] = MODIFIER_NAMES["ctrl"]
 KEY_MODIFIERS = {key: flag for flag, keys in MODIFIERS.values() for key in keys}
 KEY_MODIFIERS.update({0xA0: 0x0004, 0xA1: 0x0004, 0xA2: 0x0002, 0xA3: 0x0002,
                       0xA4: 0x0001, 0xA5: 0x0001})
+
+HOVER_MOUSE_BUTTONS = {"Mouse4": 0x05, "Mouse5": 0x06}
+HOVER_MOUSE_CODES = {name.lower(): key for name, key in HOVER_MOUSE_BUTTONS.items()}
 
 KEYS = {
     **{chr(key): key for key in range(ord("0"), ord("9") + 1)},
@@ -54,12 +57,24 @@ def modifier_flags(names):
     return flags
 
 
-def hover_modifiers(text):
-    return modifier_flags(parts(text))
-
-
 def modifier_label(flags):
     return " + ".join(name for name, (flag, _) in MODIFIERS.items() if flags & flag)
+
+
+@dataclass(frozen=True)
+class HoverShortcut:
+    modifiers: int
+    mouse_button: int | None = None
+
+    @classmethod
+    def parse(cls, text):
+        names = parts(text)
+        if len(names) == 1 and names[0] in HOVER_MOUSE_CODES:
+            return cls(0, HOVER_MOUSE_CODES[names[0]])
+        try:
+            return cls(modifier_flags(names))
+        except ValueError:
+            raise ValueError("请使用 Ctrl、Alt、Shift、Win 的组合，或单独使用鼠标侧键。") from None
 
 
 @dataclass(frozen=True)
