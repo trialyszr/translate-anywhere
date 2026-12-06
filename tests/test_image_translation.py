@@ -404,3 +404,266 @@ def test_white_text_on_dark_badge_erases_cleanly(monkeypatch):
     assert np.max(np.abs(np.median(inside, axis=(0, 1)) - np.array(badge))) < 10
     # Outer white margin outside the badge stays white.
     assert np.all(erased[5:15, 20:170] == 255)
+
+
+def test_join_block_texts_handles_cjk_punctuation_and_dehyphenate():
+    assert it.join_block_texts("第一句。", "第二句") == "第一句。第二句"
+    assert it.join_block_texts("测试", "（说明）") == "测试（说明）"
+    assert it.join_block_texts("para-", "graph") == "paragraph"
+    assert it.join_block_texts("foo-", "bar", dehyphenate=False) == "foo- bar"
+    assert it.join_block_texts("使用", "Python") == "使用 Python"
+
+
+def test_inpaint_clusters_keeps_distant_regions_separate_and_disjoint(monkeypatch):
+    grad = np.zeros((220, 460, 3), dtype=np.uint8)
+    grad[:, :, 0] = np.linspace(140, 240, 460, dtype=np.uint8)[None, :]
+    grad[:, :, 1] = np.linspace(160, 230, 220, dtype=np.uint8)[:, None]
+    grad[:, :, 2] = 210
+    image = Image.fromarray(grad)
+    draw = ImageDraw.Draw(image)
+    font = ImageFont.load_default(size=20)
+    draw.text((16, 16), "TopLeft", fill=(10, 10, 10), font=font)
+    b1 = draw.textbbox((16, 16), "TopLeft", font=font)
+    draw.text((340, 170), "BotRight", fill=(10, 10, 10), font=font)
+    b2 = draw.textbbox((340, 170), "BotRight", font=font)
+    blocks = [it.TextBlock("TopLeft", b1, (b1,)), it.TextBlock("BotRight", b2, (b2,))]
+
+    inpaint_shapes = []
+    real_inpaint = it.cv2.inpaint
+
+    def spy_inpaint(src, mask, radius, flags):
+        inpaint_shapes.append(src.shape[:2])
+        return real_inpaint(src, mask, radius, flags)
+
+    monkeypatch.setattr(it.cv2, "inpaint", spy_inpaint)
+    result = it.compose_translation(image, blocks, ["左上", "右下"])
+    assert len(changed_pixels(image, result))
+    assert len(inpaint_shapes) == 2
+    assert all(h < 120 and w < 220 for h, w in inpaint_shapes)
+
+    # Verify transitive bounding-box merging produces strictly pairwise-disjoint clusters.
+    dummy = lambda box: it._WordAnalysis(box, box, np.ones((1, 1), np.uint8),
+                                         np.zeros((1, 1), np.uint8), (0, 0, 0), (255, 255, 255), 20.0)
+    clusters = it._inpaint_clusters([
+        dummy((10, 60, 40, 80)),
+        dummy((50, 10, 90, 30)),
+        dummy((65, 35, 85, 65)),
+    ], (120, 120))
+    rois = [roi for roi, _ in clusters]
+    for i, first in enumerate(rois):
+        for second in rois[i + 1:]:
+            assert not it._boxes_overlap(first, second)
+
+
+def test_pill_fallback_shifts_inward_near_edges_and_respects_occupied():
+    rng = np.random.default_rng(123)
+    noisy = Image.fromarray(rng.integers(0, 256, (100, 300, 3), dtype=np.uint8))
+    pixels = np.asarray(noisy)
+    # Near bottom-right corner with very narrow remaining width.
+    bounds = (260, 82, 296, 98)
+    pill, box = it._render_pill_fallback(pixels, bounds, "配置参数设置", max_points=16)
+    assert pill is not None
+    assert box[0] < bounds[0] and box[2] <= 300
+    assert box[1] <= bounds[1] and box[3] <= 100
+    assert box[0] <= bounds[0] and box[2] >= bounds[2]
+
+    # Respect an occupied block on the same row to the left.
+    occupied = [(10, 80, 200, 98)]
+    pill2, box2 = it._render_pill_fallback(pixels, bounds, "配置参数设置", max_points=16, occupied=occupied)
+    assert pill2 is not None
+    assert not it._boxes_overlap(box2, occupied[0])
+    assert box2[0] >= 202 and box2[2] <= 300
+
+
+def draw_rotated_text(image, text, center, angle, *, fill="black", font_size=22):
+    """Draw text rotated clockwise by `angle` degrees centered at `center`; return its OrientedBox."""
+    font = ImageFont.load_default(size=font_size)
+    scratch = Image.new("RGBA", (1, 1))
+    x0, y0, x1, y1 = ImageDraw.Draw(scratch).textbbox((0, 0), text, font=font)
+    w, h = max(1, x1 - x0), max(1, y1 - y0)
+    pad = 2
+    layer = Image.new("RGBA", (w + 2 * pad, h + 2 * pad), (0, 0, 0, 0))
+    ImageDraw.Draw(layer).text((pad - x0, pad - y0), text, fill=fill, font=font)
+    rotated = layer.rotate(-angle, resample=Image.Resampling.BICUBIC, expand=True)
+    left = int(round(center[0] - rotated.width / 2.0))
+    top = int(round(center[1] - rotated.height / 2.0))
+    image.paste(rotated, (left, top), rotated)
+    return (float(center[0]), float(center[1]), float(w + 2 * pad), float(h + 2 * pad), float(angle))
+
+
+def test_expand_rotate_and_map_deskewed_blocks_round_trip():
+    image = Image.new("RGB", (600, 180), (226, 226, 226))
+    o_left = draw_rotated_text(image, "Recovery", (110, 80), 30.0, fill=(0, 40, 220))
+    o_right = draw_rotated_text(image, "Growth", (490, 80), 30.0, fill=(180, 0, 0))
+    gray = np.asarray(image.convert("L"))
+    deskewed, matrix = it.expand_rotate_gray(gray, 30.0)
+    assert deskewed.shape[0] > gray.shape[0]
+
+    # Map original centers forward through `matrix`, create horizontal local boxes, then map back.
+    local_blocks = []
+    for label, obox in (("Recovery", o_left), ("Growth", o_right)):
+        cx, cy, w, h, _ = obox
+        lx = matrix[0, 0] * cx + matrix[0, 1] * cy + matrix[0, 2]
+        ly = matrix[1, 0] * cx + matrix[1, 1] * cy + matrix[1, 2]
+        box = (int(round(lx - w / 2)), int(round(ly - h / 2)),
+               int(round(lx + w / 2)), int(round(ly + h / 2)))
+        assert 0 <= box[0] < box[2] <= deskewed.shape[1]
+        assert 0 <= box[1] < box[3] <= deskewed.shape[0]
+        local_blocks.append(it.TextBlock(label, box, (box,)))
+
+    mapped = it.map_deskewed_blocks(local_blocks, matrix, 30.0, gray.shape)
+    assert len(mapped) == 2
+    for expected, actual in zip((o_left, o_right), mapped):
+        assert actual.oriented_bounds is not None
+        assert abs(actual.angle - 30.0) < 0.1
+        assert abs(actual.oriented_bounds[0] - expected[0]) <= 1.5
+        assert abs(actual.oriented_bounds[1] - expected[1]) <= 1.5
+        assert abs(actual.oriented_bounds[2] - expected[2]) <= 2.0
+        assert abs(actual.oriented_bounds[3] - expected[3]) <= 2.0
+
+
+def test_unrecovered_oriented_regions_detects_slanted_and_vertical_text():
+    image = Image.new("RGB", (520, 260), (235, 235, 235))
+    draw = ImageDraw.Draw(image)
+    # Thin horizontal and vertical chart axes that must be ignored.
+    draw.line((40, 220, 480, 220), fill=(40, 40, 40), width=2)
+    draw.line((60, 20, 60, 220), fill=(40, 40, 40), width=2)
+    # Already-recognized horizontal title.
+    font = ImageFont.load_default(size=22)
+    draw.text((160, 16), "Horizontal Title", fill=(20, 20, 20), font=font)
+    h_box = draw.textbbox((160, 16), "Horizontal Title", font=font)
+    existing = [it.TextBlock("Horizontal Title", h_box, (h_box,))]
+
+    # Unrecovered slanted and vertical labels.
+    draw_rotated_text(image, "SlantedLabel", (280, 130), 30.0, fill=(200, 50, 0), font_size=24)
+    draw_rotated_text(image, "VerticalAxis", (26, 120), -90.0, fill=(0, 50, 180), font_size=22)
+
+    regions = it.unrecovered_oriented_regions(np.asarray(image.convert("L")), existing)
+    assert len(regions) == 2
+    angles = sorted(abs(r[4]) for r in regions)
+    assert 20.0 <= angles[0] <= 40.0
+    assert angles[1] >= 80.0
+
+
+def test_merge_paragraphs_and_compose_slanted_colored_labels(monkeypatch):
+    bg = (224, 224, 224)
+    image = Image.new("RGB", (680, 200), bg)
+    o_rec = draw_rotated_text(image, "Recovery", (120, 82), 30.0, fill=(0, 50, 220), font_size=26)
+    o_rcr = draw_rotated_text(image, "Recrystallization", (360, 108), 30.0, fill=(200, 60, 0), font_size=26)
+    o_g1 = draw_rotated_text(image, "Grain", (505, 62), 30.0, fill=(170, 0, 0), font_size=26)
+    o_g2 = draw_rotated_text(image, "Growth", (600, 117), 30.0, fill=(170, 0, 0), font_size=26)
+
+    rgb = np.asarray(image)
+    raw = []
+    for text, obox in (("Recovery", o_rec), ("Recrystallization", o_rcr), ("Grain", o_g1), ("Growth", o_g2)):
+        aabb = it.oriented_box_aabb(obox, rgb.shape[:2])
+        raw.append(it.TextBlock(text, aabb, (aabb,), angle=30.0, oriented_bounds=obox, oriented_words=(obox,)))
+
+    merged = it.merge_paragraphs(raw, pixels=rgb)
+    assert sorted(b.text for b in merged) == ["Grain Growth", "Recovery", "Recrystallization"]
+    assert all(abs(b.angle - 30.0) < 0.5 for b in merged)
+
+    # Pure erasure leaves zero colored/dark ink behind.
+    real_render = it.render_block
+    monkeypatch.setattr(it, "render_block", lambda text, size, color, **kw: Image.new("RGBA", size, (0, 0, 0, 0)))
+    erased = np.asarray(it.compose_translation(image, merged, ["X"] * len(merged)))
+    residual = int((np.max(np.abs(erased.astype(np.int16) - np.array(bg, dtype=np.int16)), axis=2) > 20).sum())
+    assert residual == 0
+
+    # Full rotated rendering preserves all 3 distinct ink colors along the slanted labels.
+    monkeypatch.setattr(it, "render_block", real_render)
+    mapping = {"Recovery": "Recover", "Recrystallization": "Recryst", "Grain Growth": "Grains"}
+    rendered = np.asarray(it.compose_translation(image, merged, [mapping[b.text] for b in merged]))
+    # Blue ink exists on the left, orange in the middle, dark red on the right.
+    assert ((rendered[:, :230, 2] > 160) & (rendered[:, :230, 0] < 80)).any()
+    assert ((rendered[:, 230:470, 0] > 160) & (rendered[:, 230:470, 2] < 80)).any()
+    assert ((rendered[:, 470:, 0] > 130) & (rendered[:, 470:, 1] < 60)).any()
+
+
+def test_compose_translation_handles_vertical_90_deg_text_on_gradient():
+    grad = np.zeros((240, 140, 3), dtype=np.uint8)
+    grad[:, :, 0] = np.linspace(190, 240, 240, dtype=np.uint8)[:, None]
+    grad[:, :, 1] = np.linspace(200, 245, 140, dtype=np.uint8)[None, :]
+    grad[:, :, 2] = 230
+    image = Image.fromarray(grad)
+    obox = draw_rotated_text(image, "Temperature", (65, 120), -90.0, fill=(20, 20, 20), font_size=22)
+    aabb = it.oriented_box_aabb(obox, grad.shape[:2])
+    block = it.TextBlock("Temperature", aabb, (aabb,), angle=-90.0, oriented_bounds=obox, oriented_words=(obox,))
+
+    result = it.compose_translation(image, [block], ["Temp"])
+    changed = changed_pixels(image, result)
+    assert len(changed)
+    # Far right side of gradient stays completely untouched.
+    assert np.array_equal(np.asarray(image)[:, 115:], np.asarray(result)[:, 115:])
+
+
+def test_compose_translation_mixed_horizontal_and_slanted_with_overlapping_aabbs():
+    image = Image.new("RGB", (360, 180), (245, 245, 245))
+    draw = ImageDraw.Draw(image)
+    font = ImageFont.load_default(size=20)
+    draw.text((20, 20), "Header", fill=(10, 10, 10), font=font)
+    h_box = draw.textbbox((20, 20), "Header", font=font)
+    h_block = it.TextBlock("Header", h_box, (h_box,))
+
+    # Place slanted text so its AABB overlaps h_box's corner while its tight OBB does NOT.
+    s_obox = draw_rotated_text(image, "DiagonalText", (150, 88), 35.0, fill=(0, 80, 200), font_size=22)
+    s_aabb = it.oriented_box_aabb(s_obox, (180, 360))
+    assert it._boxes_overlap(h_box, s_aabb)
+    assert it.oriented_overlap_area(it.oriented_from_aabb(h_box), s_obox) == 0.0
+    s_block = it.TextBlock("DiagonalText", s_aabb, (s_aabb,), angle=35.0,
+                           oriented_bounds=s_obox, oriented_words=(s_obox,))
+
+    result = it.compose_translation(image, [h_block, s_block], ["Top", "Diag"])
+    arr = np.asarray(result)
+    # Both blocks must be rendered (dark header text + blue diagonal text).
+    assert (arr[15:48, 15:110].max(axis=2) < 100).any()
+    assert ((arr[50:140, 80:240, 2] > 140) & (arr[50:140, 80:240, 0] < 80)).any()
+
+
+def test_unrecovered_oriented_regions_merges_collinear_multiword_strips():
+    image = Image.new("RGB", (600, 340), (230, 230, 230))
+    # Multi-word vertical label along the left edge and multi-word slanted label on the right.
+    draw_rotated_text(image, "tensile strength (MPa)", (45, 170), -90.0, fill=(0, 50, 160), font_size=24)
+    draw_rotated_text(image, "Grain Growth", (360, 170), 30.0, fill=(170, 0, 0), font_size=26)
+
+    regions = it.unrecovered_oriented_regions(np.asarray(image.convert("L")), [])
+    assert len(regions) == 2
+    angles = sorted(abs(r[4]) for r in regions)
+    assert 25.0 <= angles[0] <= 35.0
+    assert angles[1] == 90.0
+    # Both multi-word phrases are merged into full-length single strips rather than separate words.
+    assert min(r[2] for r in regions) >= 130.0
+
+
+def test_merge_paragraphs_preserves_item_with_uncaptured_left_bullet():
+    image = Image.new("RGB", (700, 160), (226, 226, 226))
+    draw = ImageDraw.Draw(image)
+    font = ImageFont.load_default(size=24)
+    # Line 1: bullet + text; Line 2: indented continuation ending with period; Line 3: bullet + outdented item.
+    draw.ellipse((20, 26, 30, 36), fill=(10, 10, 10))
+    draw.text((62, 16), "1 hour treatment at Tanneal...", fill=(10, 10, 10), font=font)
+    b1 = draw.textbbox((62, 16), "1 hour treatment at Tanneal...", font=font)
+
+    draw.text((104, 58), "decreases TS and increases %EL.", fill=(10, 10, 10), font=font)
+    b2 = draw.textbbox((104, 58), "decreases TS and increases %EL.", font=font)
+
+    draw.ellipse((20, 110, 30, 120), fill=(10, 10, 10))
+    draw.text((62, 100), "Effects of cold work are nullified!", fill=(10, 10, 10), font=font)
+    b3 = draw.textbbox((62, 100), "Effects of cold work are nullified!", font=font)
+
+    rgb = np.asarray(image)
+    blocks = [
+        it.TextBlock("1 hour treatment at Tanneal...", b1, (b1,)),
+        it.TextBlock("decreases TS and increases %EL.", b2, (b2,)),
+        it.TextBlock("Effects of cold work are nullified!", b3, (b3,)),
+    ]
+    assert it._has_left_bullet(rgb, blocks[0]) is True
+    assert it._has_left_bullet(rgb, blocks[1]) is False
+    assert it._has_left_bullet(rgb, blocks[2]) is True
+
+    merged = it.merge_paragraphs(blocks, pixels=rgb)
+    assert [b.text for b in merged] == [
+        "1 hour treatment at Tanneal...",
+        "decreases TS and increases %EL.",
+        "Effects of cold work are nullified!",
+    ]

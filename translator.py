@@ -29,6 +29,7 @@ SCREENSHOT_API_TIMEOUT = 40
 SCREENSHOT_CANCEL_POLL = 0.05
 SCREENSHOT_SPLIT_LIMIT = 3
 HAN_TEXT = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U000323af]+")
+CJK_JOIN = re.compile(r"[\u3001-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af\uff01-\uff65]")
 PART_OF_SPEECH_PREFIX = r"(?:adj|adv|aux|art|conj|det|interj|num|pron|prep|n|v|vi|vt)\.[ \t]+(?=\S)"
 PART_OF_SPEECH = re.compile(rf"^{PART_OF_SPEECH_PREFIX}", re.IGNORECASE)
 INLINE_PART_OF_SPEECH = re.compile(
@@ -272,6 +273,21 @@ def translate(text, settings, *, annotate_pos=False, auto_zh_en=False, use_cache
     return group_definitions(answer) if annotate_pos else answer
 
 
+def join_translated_parts(parts):
+    result = ""
+    for part in parts:
+        piece = part.strip()
+        if not piece:
+            continue
+        if not result:
+            result = piece
+        elif CJK_JOIN.match(result[-1]) and CJK_JOIN.match(piece[0]):
+            result += piece
+        else:
+            result = f"{result} {piece}"
+    return result
+
+
 def translate_blocks(texts, settings, still_active=lambda: True):
     if not settings.api_url or not settings.model:
         raise TranslationError("请先在设置中填写 API 地址和模型，保存后再试。")
@@ -295,7 +311,7 @@ def translate_blocks(texts, settings, still_active=lambda: True):
     translated = translate_screenshot_batches(screenshot_batches(segments), settings, instructions, still_active)
     if translated is None:
         return None
-    return [" ".join(translated[key] for key in keys) for keys in numbered]
+    return [join_translated_parts(translated[key] for key in keys) for keys in numbered]
 
 
 def translate_screenshot_batches(batches, settings, instructions, still_active):

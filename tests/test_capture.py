@@ -27,3 +27,10 @@ def test_rect_helpers():
     assert capture.nearby(rect, (0, 0), (5, 5)) and not capture.nearby(rect, (0, 0), (5, 5), margin=0)
     assert capture.overlaps((0, 0, 10, 10), (5, 5, 15, 15))
     assert not capture.overlaps((0, 0, 10, 10), (10, 0, 20, 10))
+
+
+def test_screenshot_blocks_returns_none_when_cancelled():
+    from PIL import Image
+
+    image = Image.new("RGB", (60, 30), "white")
+    assert capture.screenshot_blocks(image, "", still_active=lambda: False) is None

@@ -16,7 +16,10 @@ from winrt.windows.graphics.imaging import BitmapPixelFormat, SoftwareBitmap
 from winrt.windows.media.ocr import OcrEngine
 
 from clipboard import ClipboardError, copy_selection
-from image_translation import TextBlock, merge_paragraphs
+from image_translation import (TextBlock, block_oriented_bounds, block_oriented_words, deskew_crop,
+                               expand_rotate_gray, is_rotated_angle, join_block_texts,
+                               map_deskewed_blocks, mask_blocks, merge_paragraphs, normalize_angle,
+                               oriented_overlap_area, unrecovered_oriented_regions)
 from translator import TEXT_LIMIT
 from windows import (classic_edit_selection, control_at, foreground_window, is_window, monitor_rect,
                      password_edit_at, root_window, window_at, window_process)
@@ -311,12 +314,14 @@ def screen_word(point, language):
     return asyncio.run(recognize_at(image, ((x - crop[0]) * 2, (y - crop[1]) * 2), language))
 
 
-async def screenshot_ocr(image, language, top=0, left=0, engine=None):
+async def screenshot_ocr(image, language, top=0, left=0, engine=None, *, return_angle=False):
     maximum = OcrEngine.max_image_dimension
     scale = min(2.0, maximum / max(image.size))
     size = tuple(max(1, round(side * scale)) for side in image.size)
     grayscale = image.resize(size, Image.Resampling.LANCZOS) if size != image.size else image
     result = await recognize(grayscale, language, engine=engine)
+    raw_angle = getattr(result, "text_angle", None)
+    text_angle = float(raw_angle) if raw_angle is not None else 0.0
     scale_x, scale_y = image.width / size[0], image.height / size[1]
     blocks = []
     for line in result.lines:
@@ -341,19 +346,22 @@ async def screenshot_ocr(image, language, top=0, left=0, engine=None):
             words = tuple(box for _, box in group)
             bounds = (min(box[0] for box in words), min(box[1] for box in words),
                       max(box[2] for box in words), max(box[3] for box in words))
-            text = line.text.strip() if len(groups) == 1 else " ".join(word for word, _ in group)
+            if len(groups) == 1:
+                text = line.text.strip()
+            else:
+                text = ""
+                for word, _ in group:
+                    text = join_block_texts(text, word, dehyphenate=False)
             if text:
                 blocks.append(TextBlock(text, bounds, words))
-    return blocks
+    return (blocks, text_angle) if return_angle else blocks
 
 
 def unrecovered_bands(image, blocks):
     # Horizontal contrast picks up letter strokes without treating a horizontal rule as a line of text.
     pixels = np.asarray(image, dtype=np.int16)
-    edges = np.abs(np.diff(pixels, axis=1)) >= 30
-    for block in blocks:
-        left, top, right, bottom = block.bounds
-        edges[max(0, top - 2):bottom + 2, max(0, left - 2):right + 2] = False
+    edges = (np.abs(np.diff(pixels, axis=1)) >= 30).astype(np.uint8)
+    mask_blocks(edges, blocks, pad=2)
     rows = np.flatnonzero(edges.sum(axis=1) >= 4)
     if not rows.size:
         return
@@ -382,16 +390,117 @@ def overlaps(first, second):
             and first[1] < second[3] and second[1] < first[3])
 
 
-async def recognize_screenshot(image, language):
+def _blocks_conflict(first, second):
+    f_obox = block_oriented_bounds(first)
+    s_obox = block_oriented_bounds(second)
+    if oriented_overlap_area(f_obox, s_obox) > 0:
+        return True
+    return any(oriented_overlap_area(fw, sw) > 0
+               for fw in block_oriented_words(first)
+               for sw in block_oriented_words(second))
+
+
+async def recognize_screenshot(image, language, still_active=lambda: True):
+    if not still_active():
+        return None
     engine = create_ocr_engine(language)
-    blocks = await screenshot_ocr(image, language, engine=engine)
-    # Limit the extra OCR on dense screenshots or busy backgrounds.
+    blocks, text_angle = await screenshot_ocr(image, language, engine=engine, return_angle=True)
+    if not still_active():
+        return None
+    gray = np.asarray(image)
+    if is_rotated_angle(text_angle):
+        # WinRT reports rotated coordinates in an unexpanded center-rotated frame that can clip corners.
+        # Deskew on an expanded canvas and re-run OCR so every rotated label is captured accurately.
+        deskewed, matrix = expand_rotate_gray(gray, text_angle)
+        deskewed_blocks, residual = await screenshot_ocr(
+            Image.fromarray(deskewed), language, engine=engine, return_angle=True
+        )
+        if not still_active():
+            return None
+        if deskewed_blocks:
+            blocks = map_deskewed_blocks(
+                deskewed_blocks, matrix, text_angle, gray.shape,
+                crop_shape=deskewed.shape, residual_angle=residual,
+            )
+        else:
+            blocks = []
+
+    # 1. Recover missed slanted or vertical text before horizontal bands so slanted letters
+    #    are captured intact and polygon-masked before horizontal recovery scans nearby rows.
+    bg_median = int(round(float(np.median(gray)))) if gray.size else 255
+    mask_candidates = [
+        block for block in blocks
+        if is_rotated_angle(block.angle) or len(block.text.strip()) > 2 or block.text.strip().isdigit()
+    ]
+    for obox in unrecovered_oriented_regions(gray, mask_candidates)[:16]:
+        if not still_active():
+            return None
+        cx, cy, w, h, ang = obox
+        if abs(ang) <= 65.0:
+            angles_to_try = (ang,)
+        else:
+            bottom_to_top = ang if ang < 0 else normalize_angle(ang - 180.0)
+            angles_to_try = (bottom_to_top, normalize_angle(bottom_to_top + 180.0))
+        pad_x = max(14, int(h * 0.6))
+        pad_y = max(10, int(h * 0.4))
+        for try_ang in angles_to_try:
+            if not still_active():
+                return None
+            crop, matrix, _ = deskew_crop(gray, (cx, cy, w, h, try_ang),
+                                          pad_x=pad_x, pad_y=pad_y, border_value=bg_median)
+            raw_candidates, crop_angle = await screenshot_ocr(
+                Image.fromarray(crop), language, engine=engine, return_angle=True
+            )
+            if not still_active():
+                return None
+            if abs(crop_angle) > 20.0:
+                continue
+            mapped = map_deskewed_blocks(
+                raw_candidates, matrix, try_ang, gray.shape,
+                crop_shape=crop.shape, residual_angle=crop_angle,
+            )
+            accepted = []
+            superseded = set()
+            for candidate in mapped:
+                if not any(char.isalnum() for char in candidate.text):
+                    continue
+                conflicts = [block for block in blocks if _blocks_conflict(candidate, block)]
+                if conflicts:
+                    c_obox = block_oriented_bounds(candidate)
+                    c_area = max(1.0, c_obox[2] * c_obox[3])
+                    replaceable = (
+                        len(candidate.text.strip()) >= 4
+                        and all(
+                            not is_rotated_angle(b.angle)
+                            and len(b.text.strip()) <= 2
+                            and (b.bounds[2] - b.bounds[0]) * (b.bounds[3] - b.bounds[1]) < 0.25 * c_area
+                            for b in conflicts
+                        )
+                    )
+                    if not replaceable:
+                        continue
+                    superseded.update(id(b) for b in conflicts)
+                accepted.append(candidate)
+            if accepted:
+                if superseded:
+                    blocks = [block for block in blocks if id(block) not in superseded]
+                for candidate in accepted:
+                    center_y = (candidate.bounds[1] + candidate.bounds[3]) // 2
+                    index = next((i for i, block in enumerate(blocks) if block.bounds[1] > center_y), len(blocks))
+                    blocks.insert(index, candidate)
+                break
+
+    # 2. Recover missed horizontal lines.
     for col_left, top, col_right, bottom in list(unrecovered_bands(image, blocks))[:24]:
+        if not still_active():
+            return None
         pad_y = max(4, (bottom - top) // 4)
         pad_x = max(8, (bottom - top) // 2)
         x_start, x_end = max(0, col_left - pad_x), min(image.width, col_right + pad_x)
         y_start, y_end = max(0, top - pad_y), min(image.height, bottom + pad_y)
         for block in blocks:
+            if is_rotated_angle(block.angle):
+                continue
             b_left, b_top, b_right, b_bottom = block.bounds
             if b_left < x_end and x_start < b_right:
                 if b_bottom <= top:
@@ -401,21 +510,29 @@ async def recognize_screenshot(image, language):
         if x_end - x_start < 4 or y_end - y_start < 4:
             continue
         crop = image.crop((x_start, y_start, x_end, y_end))
-        candidates = await screenshot_ocr(crop, language, top=y_start, left=x_start, engine=engine)
+        candidates, crop_angle = await screenshot_ocr(
+            crop, language, top=y_start, left=x_start, engine=engine, return_angle=True
+        )
+        if not still_active():
+            return None
+        if is_rotated_angle(crop_angle):
+            continue
         for candidate in candidates:
             center_y = (candidate.bounds[1] + candidate.bounds[3]) // 2
             if (top <= center_y < bottom and any(char.isalnum() for char in candidate.text)
-                    and not any(overlaps(candidate.bounds, block.bounds) for block in blocks)
-                    and not any(overlaps(cw, bw) for cw in candidate.words
-                                for block in blocks for bw in block.words)):
+                    and not any(_blocks_conflict(candidate, block) for block in blocks)):
                 index = next((i for i, block in enumerate(blocks) if block.bounds[1] > center_y), len(blocks))
                 blocks.insert(index, candidate)
     return blocks
 
 
-def screenshot_blocks(image, language):
+def screenshot_blocks(image, language, still_active=lambda: True):
+    if not still_active():
+        return None
     rgb = np.asarray(image.convert("RGB"))
-    blocks = asyncio.run(recognize_screenshot(image.convert("L"), language))
+    blocks = asyncio.run(recognize_screenshot(image.convert("L"), language, still_active=still_active))
+    if blocks is None or not still_active():
+        return None
     if not blocks:
         raise CaptureError("截图里没有识别到文字。请重新框选，或检查 OCR 语言。")
     blocks = merge_paragraphs(blocks, pixels=rgb)

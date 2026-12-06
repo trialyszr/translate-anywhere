@@ -168,6 +168,18 @@ def test_translate_blocks_splits_and_rejoins_long_blocks(monkeypatch, settings):
     assert "1" in sent_keys and "2.1" in sent_keys and "2.2" in sent_keys and "2" not in sent_keys
 
 
+def test_translate_blocks_rejoins_split_cjk_without_extra_spaces(monkeypatch, settings):
+    def chinese_api(text, _settings, _instructions, *, timeout=12):
+        batch = json.loads(text)
+        mapping = {"1.1": "第一部分内容，", "1.2": "第二部分内容。", "1.3": "第三部分"}
+        return json.dumps({key: mapping[key] for key in batch}, ensure_ascii=False)
+
+    monkeypatch.setattr(translator, "chat_completion", chinese_api)
+    long_text = " ".join(["word"] * 400)
+    result = translator.translate_blocks([long_text], settings)
+    assert result == ["第一部分内容，第二部分内容。第三部分"]
+
+
 def test_screenshot_batches_retry_after_rate_limit(monkeypatch, settings):
     api = FakeBlockAPI(lambda batch, calls: TranslationRateLimited("429") if calls == 1 else None)
     monkeypatch.setattr(translator, "chat_completion", api)

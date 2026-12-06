@@ -413,15 +413,17 @@ class App:
         self.popup.present_screenshot(selection.bounds, loading, "")
 
         def work():
-            if request is not self.active:
+            still_active = lambda: self.running and request is self.active
+            if not still_active():
                 return
             try:
-                blocks = screenshot_blocks(selection.image, request.settings.ocr_language)
-                if request is not self.active:
+                blocks = screenshot_blocks(selection.image, request.settings.ocr_language,
+                                           still_active=still_active)
+                if blocks is None or not still_active():
                     return
                 translations = translate_blocks((block.text for block in blocks), request.settings,
-                                                still_active=lambda: request is self.active)
-                if translations is None or request is not self.active:
+                                                still_active=still_active)
+                if translations is None or not still_active():
                     return
                 image = compose_translation(selection.image, blocks, translations)
             except (CaptureError, TranslationError) as error:
