@@ -334,7 +334,7 @@ async def screenshot_ocr(image, language, top=0, left=0, engine=None):
                 previous = groups[-1][-1][1]
                 gap = max(box[0] - previous[2], previous[0] - box[2])
                 # OCR can combine distant labels on the same row into one line.
-                if gap > 2.5 * max(box[3] - box[1], previous[3] - previous[1]):
+                if gap > 1.8 * max(box[3] - box[1], previous[3] - previous[1]):
                     groups.append([])
             groups[-1].append((word.text, box))
         for group in groups:

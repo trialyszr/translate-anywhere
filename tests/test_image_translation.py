@@ -307,3 +307,100 @@ def test_merge_paragraphs_preserves_colored_indented_and_colon_lists():
         blocks.append(it.TextBlock(text, box, (box,)))
     merged = it.merge_paragraphs(blocks, pixels=np.asarray(image))
     assert [block.text for block in merged] == [text for text, _, _ in items]
+
+
+def test_protect_block_rules_ignores_yellow_highlight_pill():
+    image = Image.new("RGB", (420, 90), (224, 224, 224))
+    draw = ImageDraw.Draw(image)
+    draw.rounded_rectangle((110, 24, 300, 62), radius=10, fill=(239, 208, 131))
+    font = ImageFont.load_default(size=24)
+    draw.text((30, 26), "the covalent bonds are", fill=(0, 0, 0), font=font)
+    pixels = np.asarray(image)
+    structure = np.zeros(pixels.shape[:2], dtype=np.uint8)
+    it.protect_block_rules(pixels, (30, 22, 380, 60), structure)
+    assert structure.sum() == 0
+
+
+def test_highlighted_line_erases_cleanly_without_grey_smudge_or_ghost_stems(monkeypatch):
+    grey = (224, 224, 224)
+    yellow = (239, 208, 131)
+    teal = (0, 140, 140)
+    image = Image.new("RGB", (520, 140), grey)
+    draw = ImageDraw.Draw(image)
+    # Teal frame around the highlighted line (like a slide callout box)
+    draw.rectangle((14, 14, 504, 108), outline=teal, width=3)
+    # Yellow highlighter bar slightly lower than ascender tops so top 2px of capitals poke into grey
+    draw.rounded_rectangle((120, 44, 385, 84), radius=10, fill=yellow)
+    font = ImageFont.load_default(size=26)
+    word_specs = [
+        ("1.", (36, 40)),
+        ("the", (72, 40)),
+        ("limited", (130, 40)),
+        ("bonds", (255, 40)),
+        ("strong", (400, 40)),
+    ]
+    word_boxes = []
+    for word, pos in word_specs:
+        draw.text(pos, word, fill=(0, 0, 0), font=font)
+        word_boxes.append(draw.textbbox(pos, word, font=font))
+    bounds = (
+        min(b[0] for b in word_boxes),
+        min(b[1] for b in word_boxes),
+        max(b[2] for b in word_boxes),
+        max(b[3] for b in word_boxes),
+    )
+    block = it.TextBlock("1. the limited bonds strong", bounds, tuple(word_boxes))
+
+    # Inspect pure erasure before text pasting.
+    monkeypatch.setattr(it, "render_block", lambda text, size, color, **kw: Image.new("RGBA", size, (0, 0, 0, 0)))
+    erased = np.asarray(it.compose_translation(image, [block], ["翻译结果"]))
+
+    for box in word_boxes:
+        patch = erased[box[1]:box[3], box[0]:box[2]]
+        assert int((patch.max(axis=2) < 120).sum()) == 0
+    # Yellow pill interior stays yellow (not painted grey).
+    pill_mid = erased[52:76, 135:370]
+    assert np.median(pill_mid, axis=(0, 1))[2] < 165
+    # Grey background under 'the' stays grey (not painted yellow).
+    grey_word = erased[48:72, 74:112]
+    assert np.max(np.abs(np.median(grey_word, axis=(0, 1)) - np.array(grey))) < 10
+    # Teal border remains untouched.
+    orig = np.asarray(image)
+    teal_mask = (orig[:, :, 0] < 30) & (orig[:, :, 1] > 120) & (orig[:, :, 2] > 120)
+    assert np.array_equal(erased[teal_mask], orig[teal_mask])
+
+
+def test_same_row_blocks_with_different_ink_colors_do_not_merge():
+    image = Image.new("RGB", (520, 80), (224, 224, 224))
+    draw = ImageDraw.Draw(image)
+    draw.rounded_rectangle((14, 18, 230, 56), radius=10, fill=(239, 208, 131))
+    font = ImageFont.load_default(size=22)
+    draw.text((22, 22), "Crystalline", fill=(0, 0, 0), font=font)
+    b1 = draw.textbbox((22, 22), "Crystalline", font=font)
+    draw.text((260, 22), "Plastic occurs", fill=(180, 0, 0), font=font)
+    b2 = draw.textbbox((260, 22), "Plastic occurs", font=font)
+    blocks = [
+        it.TextBlock("Crystalline", b1, (b1,)),
+        it.TextBlock("Plastic occurs", b2, (b2,)),
+    ]
+    merged = it.merge_paragraphs(blocks, pixels=np.asarray(image))
+    assert [block.text for block in merged] == ["Crystalline", "Plastic occurs"]
+
+
+def test_white_text_on_dark_badge_erases_cleanly(monkeypatch):
+    badge = (24, 52, 92)
+    image = Image.new("RGB", (260, 80), (255, 255, 255))
+    draw = ImageDraw.Draw(image)
+    draw.rounded_rectangle((20, 20, 170, 58), radius=8, fill=badge)
+    font = ImageFont.load_default(size=22)
+    draw.text((34, 26), "Status", fill=(255, 255, 255), font=font)
+    box = draw.textbbox((34, 26), "Status", font=font)
+    block = it.TextBlock("Status", box, (box,))
+
+    monkeypatch.setattr(it, "render_block", lambda text, size, color, **kw: Image.new("RGBA", size, (0, 0, 0, 0)))
+    erased = np.asarray(it.compose_translation(image, [block], ["状态"]))
+    inside = erased[box[1]:box[3], box[0]:box[2]]
+    assert int((inside.min(axis=2) > 180).sum()) == 0
+    assert np.max(np.abs(np.median(inside, axis=(0, 1)) - np.array(badge))) < 10
+    # Outer white margin outside the badge stays white.
+    assert np.all(erased[5:15, 20:170] == 255)

@@ -113,13 +113,39 @@ def _union_box(first, second):
     )
 
 
-def _merge_same_row(blocks):
+def _strip_thick_bands(mask, max_thickness):
+    """Remove any horizontal component thicker than max_thickness (including rounded pill caps)."""
+    if not mask.any():
+        return mask
+    thick = cv2.morphologyEx(
+        mask, cv2.MORPH_OPEN, np.ones((max_thickness + 1, 1), np.uint8),
+        borderType=cv2.BORDER_CONSTANT, borderValue=0,
+    )
+    if not thick.any():
+        return mask
+    _, labels = cv2.connectedComponents(mask)
+    bad = np.unique(labels[thick != 0])
+    bad = bad[bad != 0]
+    if not bad.size:
+        return mask
+    return np.where(np.isin(labels, bad), np.uint8(0), mask)
+
+
+def _thin_horizontal_rules(foreground, min_length, max_thickness):
+    """Keep thin horizontal lines (underlines / rules) while rejecting filled highlight bands."""
+    strokes = horizontal_strokes(foreground, min_length)
+    return _strip_thick_bands(strokes, max_thickness)
+
+
+def _merge_same_row(blocks, pixels=None):
     """Join horizontally adjacent fragments on the same line (e.g. from split or recovered OCR)."""
     ordered = sorted(blocks, key=lambda b: ((b.bounds[1] + b.bounds[3]) // 2, b.bounds[0]))
     merged = []
+    merged_colors = []
     for block in ordered:
         b_left, b_top, b_right, b_bottom = block.bounds
         b_height = b_bottom - b_top
+        b_color = _block_ink_color(pixels, block) if pixels is not None else None
         best_index = None
         best_gap = None
         for index, existing in enumerate(merged):
@@ -138,10 +164,15 @@ def _merge_same_row(blocks):
                 # Duplicate OCR fragment on the same row: keep the wider block and drop the duplicate.
                 if (b_right - b_left) > (e_right - e_left):
                     merged[index] = block
+                    merged_colors[index] = b_color
                 best_index = -1
                 break
+            e_color = merged_colors[index]
+            if b_color is not None and e_color is not None:
+                if max(abs(a - b) for a, b in zip(b_color, e_color)) > 45:
+                    continue
             gap = max(b_left - e_right, e_left - b_right)
-            if gap > max(20, int(2.6 * max(e_height, b_height))):
+            if gap > max(18, int(2.0 * max(e_height, b_height))):
                 continue
             if best_gap is None or gap < best_gap:
                 best_index = index
@@ -150,6 +181,7 @@ def _merge_same_row(blocks):
             continue
         if best_index is None:
             merged.append(block)
+            merged_colors.append(b_color)
         else:
             existing = merged[best_index]
             if b_left >= existing.bounds[0]:
@@ -159,6 +191,8 @@ def _merge_same_row(blocks):
                 text = _join_block_texts(block.text, existing.text)
                 words = block.words + existing.words
             merged[best_index] = TextBlock(text, _union_box(existing.bounds, block.bounds), words)
+            if merged_colors[best_index] is None:
+                merged_colors[best_index] = b_color
     return sorted(merged, key=lambda b: (b.bounds[1], b.bounds[0]))
 
 
@@ -240,7 +274,7 @@ def merge_paragraphs(blocks, pixels=None):
     if len(blocks) <= 1:
         return list(blocks)
 
-    rows = _merge_same_row(blocks)
+    rows = _merge_same_row(blocks, pixels=pixels)
     colors = ([_block_ink_color(pixels, block) for block in rows]
               if pixels is not None else [None] * len(rows))
     groups = []
@@ -323,16 +357,20 @@ def merge_paragraphs(blocks, pixels=None):
 
 def protect_block_rules(pixels, bounds, structure):
     left, top, right, bottom = bounds
-    length = max(16, 3 * (bottom - top) // 2)
+    box_h = max(1, bottom - top)
+    max_thick = max(3, min(5, box_h // 6))
+    length = max(16, 3 * box_h // 2)
     height, width = structure.shape
-    area = np.s_[max(0, top - INPAINT_RADIUS):min(height, bottom + INPAINT_RADIUS),
-                 max(0, left - INPAINT_RADIUS):min(width, right + INPAINT_RADIUS)]
-    region = pixels[area].astype(np.int16)
-    if length > region.shape[1]:
+    # Pad vertically beyond max_thick so exterior background transitions are rejected as thick bands.
+    pad_y = max(10, max_thick + 6)
+    y0, y1 = max(0, top - pad_y), min(height, bottom + pad_y)
+    x0, x1 = max(0, left - INPAINT_RADIUS), min(width, right + INPAINT_RADIUS)
+    region = pixels[y0:y1, x0:x1].astype(np.int16)
+    if length > region.shape[1] or region.shape[0] < 3:
         return
     background = np.median(region.reshape(-1, 3), axis=0)
     foreground = (np.max(np.abs(region - background), axis=2) >= 24).astype(np.uint8)
-    strokes = horizontal_strokes(foreground, length)
+    strokes = _thin_horizontal_rules(foreground, length, max_thick)
     # A single row of joined-up serifs can look like a rule. Require neighboring
     # rows for broken strokes and still accept solid one-pixel rules.
     adjacent = np.zeros_like(strokes)
@@ -341,7 +379,46 @@ def protect_block_rules(pixels, bounds, structure):
     kernel_width = length if length % 2 else length + 1
     solid = cv2.morphologyEx(foreground, cv2.MORPH_OPEN, np.ones((1, kernel_width), np.uint8),
                              borderType=cv2.BORDER_CONSTANT, borderValue=0)
-    structure[area] |= (strokes & adjacent) | solid
+    solid = _strip_thick_bands(solid, max_thick)
+    rules = (strokes & adjacent) | solid
+    # Copy only the slice around the block into the global structure mask.
+    keep_y0 = max(0, top - INPAINT_RADIUS)
+    keep_y1 = min(height, bottom + INPAINT_RADIUS)
+    structure[keep_y0:keep_y1, x0:x1] |= rules[keep_y0 - y0:keep_y1 - y0]
+
+
+def _interior_background(inside_patch):
+    """Estimate a clean dominant background inside a word box using RGB mode clustering."""
+    flat = inside_patch.reshape(-1, 3)
+    if flat.shape[0] < 16:
+        return None
+    bins = np.clip(flat, 0, 255) >> 4
+    keys = (bins[:, 0].astype(np.int32) << 8) | (bins[:, 1].astype(np.int32) << 4) | bins[:, 2].astype(np.int32)
+    uniq, counts = np.unique(keys, return_counts=True)
+    top_key = uniq[int(np.argmax(counts))]
+    seed = np.median(flat[keys == top_key], axis=0)
+    devs = np.max(np.abs(flat - seed), axis=1)
+    bg_pixels = flat[devs <= 22]
+    if bg_pixels.shape[0] < flat.shape[0] * 0.30:
+        return None
+    bg = np.median(bg_pixels, axis=0)
+    noise = float(np.percentile(np.max(np.abs(bg_pixels - bg), axis=1), 75))
+    if noise > 22:
+        return None
+    return bg, noise
+
+
+def _segment_distance(patch, bg1, bg2):
+    """Per-pixel max-channel distance to the RGB line segment connecting bg1 and bg2."""
+    p = patch.astype(np.float32)
+    a = bg1.astype(np.float32)
+    u = bg2.astype(np.float32) - a
+    uu = float(np.dot(u, u))
+    if uu < 1.0:
+        return np.max(np.abs(p - a), axis=2)
+    t = np.clip(np.sum((p - a) * u, axis=2) / uu, 0.0, 1.0)
+    proj = a + t[..., None] * u
+    return np.max(np.abs(p - proj), axis=2)
 
 
 def _analyze_word(pixels, bounds):
@@ -360,29 +437,111 @@ def _analyze_word(pixels, bounds):
     background = np.median(patch[border], axis=0)
     high_contrast = (np.max(np.abs(patch - background), axis=2) >= 12).astype(np.uint8)
 
-    # A straight stroke continuing outside both sides of a word can be a table rule.
+    # Detect genuine thin table rules / underlines without confusing exterior highlight edges or letter stems.
+    max_h_thick = max(3, min(5, h // 6))
+    max_v_thick = max(3, min(5, w // 6))
     protected = np.zeros_like(high_contrast)
-    if x and right > x1:
-        protected |= horizontal_strokes(high_contrast, w + 2)
+    ctx_hc = None
+    ctx_y_offset = 0
+    if (x and right > x1) or w >= 12:
+        # Check horizontal rule thickness with extra vertical context so exterior background isn't mistaken for a rule.
+        ctx_pad = max(8, max_h_thick + 4)
+        cy0, cy1 = max(0, y0 - ctx_pad), min(height, y1 + ctx_pad)
+        ctx = pixels[cy0:cy1, left:right].astype(np.int16)
+        ctx_hc = (np.max(np.abs(ctx - background), axis=2) >= 12).astype(np.uint8)
+        ctx_y_offset = top - cy0
+    if x and right > x1 and ctx_hc is not None:
+        h_rules = _thin_horizontal_rules(ctx_hc, w + 2, max_h_thick)
+        protected |= h_rules[ctx_y_offset:ctx_y_offset + patch.shape[0]]
     if y and bottom > y1:
-        protected |= cv2.morphologyEx(high_contrast, cv2.MORPH_OPEN,
-                                     np.ones((h + 2, 1), np.uint8),
-                                     borderType=cv2.BORDER_CONSTANT, borderValue=0)
+        v_rules = cv2.morphologyEx(high_contrast, cv2.MORPH_OPEN,
+                                   np.ones((h + 2, 1), np.uint8),
+                                   borderType=cv2.BORDER_CONSTANT, borderValue=0)
+        thick_v = cv2.morphologyEx(v_rules, cv2.MORPH_OPEN,
+                                   np.ones((1, max_v_thick + 1), np.uint8),
+                                   borderType=cv2.BORDER_CONSTANT, borderValue=0)
+        if thick_v.any():
+            v_rules = v_rules & (cv2.dilate(thick_v, np.ones((1, 3), np.uint8)) == 0)
+        # A real vertical rule has uniform color top-to-bottom (not grey border + black letter stem + grey border).
+        for col in np.flatnonzero(v_rules.any(axis=0)):
+            rows = np.flatnonzero(v_rules[:, col])
+            col_pixels = patch[rows, col]
+            col_median = np.median(col_pixels, axis=0)
+            if (np.max(np.abs(col_pixels[0] - col_median)) > 35
+                    or np.max(np.abs(col_pixels[-1] - col_median)) > 35
+                    or np.percentile(np.max(np.abs(col_pixels - col_median), axis=1), 90) > 28):
+                v_rules[:, col] = 0
+        protected |= v_rules
     border &= protected == 0
-    if w >= 12:
+    if w >= 12 and ctx_hc is not None:
         # An underline can end near the last letter and still cover the sampling rows.
-        rules = horizontal_strokes(high_contrast, w * 9 // 10)
+        rules = _thin_horizontal_rules(ctx_hc, w * 9 // 10, max_h_thick)[ctx_y_offset:ctx_y_offset + patch.shape[0]]
         border[:y] &= rules[:y] == 0
         border[y + h:] &= rules[y + h:] == 0
     edge = patch[border]
-    if not edge.size:
-        return None
-    background = np.median(edge, axis=0)
-    noise = float(np.percentile(np.max(np.abs(edge - background), axis=1), 75))
-    if noise > 55:
-        return None
-    distance = np.max(np.abs(patch - background), axis=2)
-    threshold = max(12, noise + 8)
+    if edge.size:
+        background = np.median(edge, axis=0)
+        noise = float(np.percentile(np.max(np.abs(edge - background), axis=1), 75))
+    else:
+        noise = 999.0
+
+    # Handle boxes straddling a two-color background edge (e.g. text on a highlighter pill).
+    straddling = False
+    interior_only = False
+    bg_pair = None
+    interior = _interior_background(patch[inside])
+    bg_candidates = []
+    if edge.size:
+        edge_cluster = _interior_background(edge)
+        if edge_cluster is not None:
+            e_bg1, e_noise1 = edge_cluster
+            other_edge = edge[np.max(np.abs(edge - e_bg1), axis=1) >= 20]
+            if other_edge.shape[0] >= max(4, int(edge.shape[0] * 0.10)):
+                e_bg2 = np.median(other_edge, axis=0)
+                if np.max(np.abs(e_bg2 - e_bg1)) >= 20:
+                    bg_candidates.append((e_bg1, e_bg2, e_noise1))
+        if interior is not None:
+            int_bg, int_noise = interior
+            if np.max(np.abs(background - int_bg)) >= 20:
+                bg_candidates.append((int_bg, background, int_noise))
+
+    for cand_bg1, cand_bg2, cand_noise in bg_candidates:
+        seg_dist = _segment_distance(patch, cand_bg1, cand_bg2)
+        seg_thresh = max(14.0, cand_noise + 8.0)
+        seg_ink = (seg_dist[inside] >= seg_thresh) & (protected[inside] == 0)
+        if (seg_ink.sum() >= max(6, int(w * h * 0.015))
+                and float(seg_dist[inside][seg_ink].max()) >= 40.0):
+            straddling = True
+            non_ink = patch[inside][~seg_ink]
+            if non_ink.size:
+                d1 = np.max(np.abs(non_ink - cand_bg1), axis=1)
+                d2 = np.max(np.abs(non_ink - cand_bg2), axis=1)
+                c1_count = int((d1 <= 22).sum())
+                c2_count = int((d2 <= 22).sum())
+                primary_bg, secondary_bg = (cand_bg1, cand_bg2) if c1_count >= c2_count else (cand_bg2, cand_bg1)
+                both_inside = (c1_count > 0) and (c2_count > 0)
+            else:
+                primary_bg, secondary_bg = cand_bg1, cand_bg2
+                both_inside = True
+            background = primary_bg
+            bg_pair = (primary_bg, secondary_bg)
+            distance = seg_dist
+            threshold = seg_thresh
+            noise = max(cand_noise, FLAT_BG_NOISE + 1.0) if both_inside else cand_noise
+            protected &= (seg_dist >= seg_thresh).astype(np.uint8)
+            break
+
+    if not straddling:
+        if noise > 55:
+            # Border may straddle a badge/card edge (e.g. white text on dark pill on white slide).
+            if interior is None:
+                return None
+            background, noise = interior
+            interior_only = True
+            protected = np.zeros_like(protected)
+        distance = np.max(np.abs(patch - background), axis=2)
+        threshold = max(12, noise + 8)
+
     foreground = distance >= threshold
     ink_inside = (foreground[inside] != 0) & (protected[inside] == 0)
     if not ink_inside.any():
@@ -392,15 +551,21 @@ def _analyze_word(pixels, bounds):
     color = tuple(int(round(channel)) for channel in np.median(ink_pixels, axis=0))
     bg_color = tuple(int(round(channel)) for channel in background)
 
-    # Expand ink by 1px into the border ONLY where actual stroke/ClearType pixels touch the word box.
-    full_ink = np.zeros(patch.shape[:2], dtype=np.uint8)
-    full_ink[inside] = ink_inside.astype(np.uint8)
-    touching = cv2.dilate(full_ink, np.ones((3, 3), np.uint8)) > 0
-    halo_ring = np.zeros(patch.shape[:2], dtype=bool)
-    halo_ring[max(0, y - 1):min(patch.shape[0], y + h + 1),
-              max(0, x - 1):min(patch.shape[1], x + w + 1)] = True
-    halo_ring[inside] = False
-    halo_ink = halo_ring & touching & (foreground != 0) & (protected == 0)
+    # Expand ink into the 2px border where actual anti-aliased stroke pixels touch the word box.
+    halo_ink = np.zeros(patch.shape[:2], dtype=bool)
+    if not interior_only:
+        full_ink = np.zeros(patch.shape[:2], dtype=np.uint8)
+        full_ink[inside] = ink_inside.astype(np.uint8)
+        touching = cv2.dilate(full_ink, np.ones((5, 5), np.uint8)) > 0
+        ink_arr = np.array(color, dtype=np.float32)
+        if bg_pair is not None:
+            on_ink_ramp = (
+                (_segment_distance(patch, bg_pair[0], ink_arr) <= 35.0)
+                | (_segment_distance(patch, bg_pair[1], ink_arr) <= 35.0)
+            )
+        else:
+            on_ink_ramp = _segment_distance(patch, background, ink_arr) <= 35.0
+        halo_ink = border & touching & (foreground != 0) & on_ink_ramp & (protected == 0)
 
     kernel_size = 5 if h >= 26 else 3
     dilated_inside = cv2.dilate(ink_inside.astype(np.uint8), np.ones((kernel_size, kernel_size), np.uint8))
@@ -420,18 +585,27 @@ def _analyze_word(pixels, bounds):
 
 
 def _fallback_word(pixels, bounds, color, background, noise):
-    """Synthesize a word mask from sibling words' colors when one word's border is too noisy."""
+    """Synthesize a word mask from sibling ink color while respecting the word's own background."""
     x0, y0, x1, y1 = bounds
     patch = pixels[y0:y1, x0:x1].astype(np.int16)
     if not patch.size:
         return None
-    bg = np.array(background, dtype=np.int16)
+    local = _interior_background(patch)
+    if local is not None:
+        local_bg_arr, local_noise = local
+        bg = local_bg_arr.astype(np.int16)
+        bg_color = tuple(int(round(c)) for c in local_bg_arr)
+        word_noise = local_noise
+    else:
+        bg = np.array(background, dtype=np.int16)
+        bg_color = background
+        word_noise = max(noise, FLAT_BG_NOISE + 1.0)
     fg = np.array(color, dtype=np.int16)
     dist_bg = np.max(np.abs(patch - bg), axis=2)
     dist_fg = np.max(np.abs(patch - fg), axis=2)
-    ink = (dist_bg >= max(12, noise + 8)) & (dist_fg <= dist_bg)
+    ink = (dist_bg >= max(12, word_noise + 8)) & (dist_fg <= dist_bg)
     if not ink.any():
-        ink = dist_bg >= max(18, noise + 12)
+        ink = dist_bg >= max(18, word_noise + 12)
     if not ink.any():
         return None
     kernel_size = 5 if (y1 - y0) >= 26 else 3
@@ -442,8 +616,8 @@ def _fallback_word(pixels, bounds, color, background, noise):
         mask=mask,
         protected=np.zeros_like(mask),
         color=color,
-        background=background,
-        noise=max(noise, FLAT_BG_NOISE + 1.0),
+        background=bg_color,
+        noise=word_noise,
     )
 
 
