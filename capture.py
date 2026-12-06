@@ -105,12 +105,16 @@ def accessible_word(controls, point):
     return ""
 
 
+_UIA_ERRORS = (COMError, OSError, LookupError, AttributeError, ValueError, TypeError)
+
+
 def text_pattern_selection(pattern, target=None):
     selections = []
-    for text_range in pattern.GetSelection():
-        text = text_range.GetText(TEXT_LIMIT + 1).strip()
+    for text_range in pattern.GetSelection() or ():
+        raw = text_range.GetText(TEXT_LIMIT + 1)
+        text = raw.strip() if isinstance(raw, str) else ""
         if text and (target is None or any(nearby(rect, target.start, target.point)
-                                           for rect in text_range.GetBoundingRectangles())):
+                                           for rect in text_range.GetBoundingRectangles() or ())):
             selections.append(text)
     return "\n".join(selections)
 
@@ -123,7 +127,7 @@ def selection_provider(controls, target=None):
                 text = text_pattern_selection(pattern, target)
                 if text:
                     return text, partial(text_pattern_selection, pattern)
-        except COMError:
+        except _UIA_ERRORS:
             # One provider disappearing should not prevent another from reading the selection.
             continue
     return None
@@ -136,7 +140,7 @@ def find_selection(target):
             if window_at(point) == target.window:
                 try:
                     controls.extend(ancestors(automation.ControlFromPoint(*point)))
-                except COMError:
+                except _UIA_ERRORS:
                     continue
         result = selection_provider(controls, target)
         if result is not None:
@@ -148,7 +152,10 @@ def find_selection(target):
             if text:
                 return text, read
 
-    focused = list(ancestors(automation.GetFocusedControl()))
+    try:
+        focused = list(ancestors(automation.GetFocusedControl()))
+    except _UIA_ERRORS:
+        return None
     source_process = window_process(target.window)
     if not any(root_window(control.NativeWindowHandle) == target.window or
                control.ProcessId == source_process for control in focused):
@@ -175,7 +182,7 @@ class SelectionReader:
         self.target = None
         self.read_source = None
 
-    def update(self, target, allow_copy, recheck_clipboard, clipboard_window, is_current):
+    def update(self, target, allow_copy, clipboard_window, is_current):
         if target is not None and foreground_window() != target.window:
             target = None
         if target is not None:
@@ -188,22 +195,21 @@ class SelectionReader:
                     self.target = target
                     return Selection(target, text)
             except PasswordField:
-                allow_copy = recheck_clipboard = False
-            except COMError:
+                allow_copy = False
+            except _UIA_ERRORS:
                 pass
 
-        clipboard_source = (self.target is not None and self.read_source is None
-                            and target is not None and self.target.window == target.window)
-        if target is not None and (allow_copy or (clipboard_source and recheck_clipboard)):
+        if target is not None and allow_copy:
             try:
-                text = copy_selection(target.window, clipboard_window, is_current, TEXT_LIMIT)
+                text = copy_selection(target.window, clipboard_window, is_current, TEXT_LIMIT,
+                                      wait_for_release=0.25)
             except ClipboardError as error:
                 raise CaptureError(str(error)) from error
             if text and is_current():
                 self.target = target
                 self.read_source = None
                 return Selection(target, text, uses_clipboard=True)
-            if text == "" and clipboard_source:
+            if text == "" and self.target is not None and self.read_source is None and self.target.window == target.window:
                 return self.read_existing(is_current, clipboard_empty=True)
 
         return self.read_existing(is_current)
@@ -222,6 +228,8 @@ class SelectionReader:
             except COMError as error:
                 # The provider can disappear when its document or control is replaced.
                 text = "" if error.hresult & 0xFFFFFFFF == 0x80040201 else None
+            except _UIA_ERRORS:
+                text = None
         if text is None or not is_current():
             return None
         if not text:
@@ -242,7 +250,7 @@ class SelectionReader:
                 return Selection(target, text)
         except PasswordField:
             return None
-        except COMError:
+        except _UIA_ERRORS:
             pass
         if not is_current() or foreground_window() != target.window:
             return None
@@ -257,7 +265,7 @@ class SelectionReader:
             return Selection(target, text, uses_clipboard=True)
         return None
 
-    def check_active(self, target, recheck_clipboard, clipboard_window, is_current):
+    def check_active(self, is_current):
         """Check whether the currently tracked selection still exists."""
         if self.target is None or not is_current():
             return None
@@ -265,15 +273,6 @@ class SelectionReader:
             return self.read_existing(is_current)
         if not is_window(self.target.window):
             return self.read_existing(is_current, clipboard_empty=True)
-        if (recheck_clipboard and target is not None
-                and target.window == self.target.window
-                and foreground_window() == target.window):
-            try:
-                text = copy_selection(target.window, clipboard_window, is_current, TEXT_LIMIT)
-            except ClipboardError as error:
-                raise CaptureError(str(error)) from error
-            if text == "":
-                return self.read_existing(is_current, clipboard_empty=True)
         return None
 
 

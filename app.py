@@ -23,12 +23,15 @@ from ui import Popup, SettingsView
 POLL_MS = 20
 HOVER_DELAY = 0.48
 HOVER_RADIUS = 5
-DRAG_RADIUS = 9
+DRAG_RADIUS = 5
+DOUBLE_CLICK_TIME = 0.50
+DOUBLE_CLICK_RADIUS = 8
 PENDING_RESULT_RADIUS = 55
 SELECTION_INTERVAL = 0.25
 SELECTION_INPUT_DELAY = 0.08
 SELECTION_TAP_MAX = 0.45
-SELECTION_EDIT_KEYS = (0x08, 0x09, 0x0D, 0x1B, *range(0x21, 0x29), 0x2E, ord("A"), ord("X"), ord("V"))
+SELECTION_NAV_KEYS = tuple(range(0x21, 0x29))
+SELECTION_DISMISS_KEYS = (0x08, 0x09, 0x0D, 0x1B, 0x2E)
 SELECTION_TAP_BLOCKERS = (0x01, 0x02, 0x04, 0x05, 0x06, *KEYS.values())
 TITLES = {"hover": "取词翻译", "selection": "选中文本翻译", "clipboard": "剪贴板翻译", "screenshot": "截图翻译"}
 CAPTURE_MODES = {"hover_enabled": ("hover", "取词"), "selection": ("selection", "选中文本翻译")}
@@ -92,13 +95,14 @@ class App:
         self.selection_tap_disqualified = False
         self.drag = None
         self.dragged = False
+        self.double_clicked = False
+        self.last_click = None
         self.selected = None
         self.selection_click = None
         self.selection_due = 0
         self.selection_checking = False
         self.selection_revision = 0
-        self.selection_keys_down = False
-        self.recheck_clipboard_selection = False
+        self.selection_hotkey_token = 0
         self.stationary = None
         self.stationary_since = 0
         self.hover_attempted = False
@@ -173,13 +177,15 @@ class App:
         self.waiting_for_translation = False
         self.popup.hide()
 
-    def reset_selection_input(self):
+    def reset_selection_input(self, *, clear_click_history=False):
         self.selection_revision += 1
+        self.selection_hotkey_token += 1
         self.drag = None
         self.dragged = False
+        self.double_clicked = False
+        if clear_click_history:
+            self.last_click = None
         self.selection_click = None
-        self.selection_keys_down = False
-        self.recheck_clipboard_selection = False
 
     def save(self):
         recorder = self.view.shortcut_recorder
@@ -214,7 +220,7 @@ class App:
         self.hotkey_conflicts = conflicts
         self.view.update_shortcut_hints(bindings, conflicts,
                                         settings.selection_mode, self.selection_shortcut.label)
-        self.reset_selection_input()
+        self.reset_selection_input(clear_click_history=True)
         if not auto_selection_enabled:
             self.selected = None
         self.tray.update_settings(settings)
@@ -248,7 +254,7 @@ class App:
         if mode == "hover":
             self.reset_hover()
         else:
-            self.reset_selection_input()
+            self.reset_selection_input(clear_click_history=True)
             if not enabled:
                 self.selected = None
         self.view.values[option].set(enabled)
@@ -311,7 +317,7 @@ class App:
     def clipboard(self):
         if self.screenshot_timer or self.screen_picker:
             return
-        self.reset_selection_input()
+        self.reset_selection_input(clear_click_history=True)
         self.dismiss()
         point = windows.cursor()
         if point is None:
@@ -333,7 +339,8 @@ class App:
         return bool(current.api_url and current.model) or (current.offline_dict and ready)
 
     def trigger_selection(self):
-        if self.screenshot_timer or self.screen_picker or not self.settings.selection:
+        if (self.screenshot_timer or self.screen_picker or not self.settings.selection
+                or (self.active is not None and self.active.mode == "screenshot")):
             return
         point = windows.cursor()
         if point is None:
@@ -341,23 +348,15 @@ class App:
         window = windows.foreground_window()
         if not window or window in (self.hwnd, self.popup.hwnd):
             return
-        if not self.word_lookup_ready():
-            self.show_settings()
-            self.view.status.set("请先下载或导入离线词典，或配置翻译 API，再使用选中文本翻译。")
-            return
-        self.reset_selection_input()
-        self.selected = None
-        self.dismiss()
-        self.reset_hover()
+        self.selection_hotkey_token += 1
+        token = self.selection_hotkey_token
         target = Target(point, window)
-        request = Request("selection", target, self.settings, live_selection=True)
-        self.active = request
-        self.waiting_for_translation = True
         wait_keys = ((self.selection_shortcut.mouse_button,)
                      if self.selection_shortcut.mouse_button is not None else ())
 
         def is_current():
-            return self.running and request is self.active
+            return (self.running and token == self.selection_hotkey_token
+                    and not self.screenshot_timer and not self.screen_picker)
 
         def work():
             selection, error = None, ""
@@ -368,7 +367,7 @@ class App:
                     error = str(failure)
                 except Exception:
                     error = "读取选中文字失败。"
-            self.events.put(("selection_hotkey_read", request, selection, error))
+            self.events.put(("selection_hotkey_read", token, target, selection, error))
 
         self.selection_worker.submit(work)
 
@@ -380,7 +379,7 @@ class App:
             self.view.status.set("请先配置翻译 API，再使用截图翻译。")
             return
         self.dismiss()
-        self.reset_selection_input()
+        self.reset_selection_input(clear_click_history=True)
         self.reset_hover()
         # Give the tray menu and any previous result time to clear from the screen.
         self.screenshot_timer = self.root.after(80, self.open_screen_picker)
@@ -516,24 +515,29 @@ class App:
                         self.view.status.set(error)
                     self.apply_selection(selection)
             elif event == "selection_hotkey_read":
-                request, selection, error = values
-                if request is not self.active:
+                token, target, selection, error = values
+                if (token != self.selection_hotkey_token or self.screenshot_timer or self.screen_picker
+                        or (self.active is not None and self.active.mode == "screenshot")):
                     continue
                 if error:
-                    self.active = replace(request, live_selection=False)
-                    self.waiting_for_translation = False
-                    self.popup.present(request.target.point, TITLES["selection"], text=error)
-                elif selection is None or not selection.text:
-                    self.active = replace(request, live_selection=False)
-                    self.waiting_for_translation = False
-                    self.popup.present(request.target.point, TITLES["selection"], text="请先选中要翻译的文字。")
-                elif len(selection.text) > TEXT_LIMIT:
-                    self.selected = selection
-                    self.waiting_for_translation = False
-                    self.popup.present(request.target.point, TITLES["selection"],
+                    self.view.status.set(error)
+                    continue
+                if selection is None or not selection.text:
+                    continue
+                if not self.word_lookup_ready():
+                    self.show_settings()
+                    self.view.status.set("请先下载或导入离线词典，或配置翻译 API，再使用选中文本翻译。")
+                    continue
+                self.reset_selection_input(clear_click_history=True)
+                self.dismiss()
+                self.reset_hover()
+                request = Request("selection", target, self.settings, live_selection=True)
+                self.active = request
+                self.selected = selection
+                if len(selection.text) > TEXT_LIMIT:
+                    self.popup.present(target.point, TITLES["selection"],
                                        text=f"选中文字超过 {TEXT_LIMIT} 字，请缩小选区。")
                 else:
-                    self.selected = selection
                     self.request_translation(request, selection.text)
             elif event == "translated":
                 request, text, answer, error = values
@@ -620,13 +624,7 @@ class App:
                 or (self.active and self.active.mode == "screenshot")):
             return
         now = monotonic()
-        keys_down = bool(self.selected and self.selected.uses_clipboard
-                         and any(windows.key_down(key) for key in SELECTION_EDIT_KEYS))
-        if self.selection_keys_down and not keys_down:
-            self.recheck_clipboard_selection = True
-            self.selection_due = now + SELECTION_INPUT_DELAY
-        self.selection_keys_down = keys_down
-        if self.selection_checking or self.left_down or keys_down or now < self.selection_due:
+        if self.selection_checking or self.left_down or now < self.selection_due:
             return
         self.selection_due = now + SELECTION_INTERVAL
         window = windows.foreground_window()
@@ -636,9 +634,7 @@ class App:
             target = click
         else:
             dragged = False
-        recheck = (click is not None and target is click) or self.recheck_clipboard_selection
         self.selection_click = None
-        self.recheck_clipboard_selection = False
         if target is None and self.selected is None:
             return
 
@@ -653,9 +649,9 @@ class App:
             if is_current():
                 try:
                     if auto_mode:
-                        selection = self.selection_reader.update(target, dragged, recheck, self.hwnd, is_current)
+                        selection = self.selection_reader.update(target, dragged, self.hwnd, is_current)
                     else:
-                        selection = self.selection_reader.check_active(target, recheck, self.hwnd, is_current)
+                        selection = self.selection_reader.check_active(is_current)
                 except CaptureError as failure:
                     error = str(failure)
                 except Exception:
@@ -709,6 +705,14 @@ class App:
             self.selection_tap_disqualified = True
         return False
 
+    @staticmethod
+    def clipboard_dismiss_key_down(modifiers):
+        if any(windows.key_down(key) for key in SELECTION_DISMISS_KEYS):
+            return True
+        if not (modifiers & 0x0004) and any(windows.key_down(key) for key in SELECTION_NAV_KEYS):
+            return True
+        return modifiers == 0x0002 and (windows.key_down(ord("X")) or windows.key_down(ord("V")))
+
     def update_gestures(self, point):
         left_down = windows.key_down(windows.VK_LEFT)
         modifiers = windows.modifiers_down()
@@ -721,12 +725,14 @@ class App:
             self.reset_selection_hotkey(modifiers)
             return
         if dismiss_down and not self.dismiss_down:
+            self.selection_hotkey_token += 1
             if self.screenshot_timer or self.screen_picker:
                 self.cancel_screenshot()
             elif self.active is not None:
-                if self.settings.selection_mode == "hotkey":
+                if (self.settings.selection_mode == "hotkey"
+                        or (self.selected is not None and self.selected.uses_clipboard)):
                     self.selected = None
-                    self.reset_selection_input()
+                    self.reset_selection_input(clear_click_history=True)
                 self.dismiss()
                 self.hover_attempted = True
         self.dismiss_down = dismiss_down
@@ -740,6 +746,12 @@ class App:
             return
         screenshot = self.active is not None and self.active.mode == "screenshot"
         selection = self.active is not None and self.active.live_selection
+        if (selection and self.selected is not None and self.selected.uses_clipboard
+                and self.clipboard_dismiss_key_down(modifiers)):
+            self.selected = None
+            self.reset_selection_input(clear_click_history=True)
+            self.dismiss()
+            selection = False
         if screenshot and not self.popup.bounds:
             return
         if self.popup.bounds:
@@ -754,16 +766,27 @@ class App:
                 return
 
         if button_changed and left_down:
-            if not selection:
+            clipboard_selection = bool(selection and self.selected is not None and self.selected.uses_clipboard)
+            if not selection or clipboard_selection:
+                if clipboard_selection:
+                    self.selected = None
                 self.dismiss()
             self.reset_hover()
             self.reset_selection_input()
             hwnd = windows.window_at(point)
-            track_drag = self.settings.selection and (
-                self.settings.selection_mode == "auto"
-                or (selection and self.selected is not None and self.selected.uses_clipboard)
-            )
-            self.drag = Target(point, hwnd) if track_drag and hwnd and hwnd != self.hwnd else None
+            track_drag = self.settings.selection and self.settings.selection_mode == "auto"
+            if track_drag and hwnd and hwnd != self.hwnd:
+                self.drag = Target(point, hwnd)
+                now = monotonic()
+                if (self.settings.selection_mode == "auto" and self.last_click is not None
+                        and self.last_click[2] == hwnd
+                        and now - self.last_click[0] <= DOUBLE_CLICK_TIME
+                        and distance(self.last_click[1], point) <= DOUBLE_CLICK_RADIUS):
+                    self.double_clicked = True
+                self.last_click = (now, point, hwnd)
+            else:
+                self.drag = None
+                self.last_click = None
         if self.drag and distance(self.drag.point, point) >= DRAG_RADIUS:
             self.dragged = True
         if left_down:
@@ -771,9 +794,20 @@ class App:
         if self.drag:
             start = self.drag
             self.drag = None
-            if windows.window_at(point) == start.window or windows.foreground_window() == start.window:
-                target = Target(point, start.window, start.point)
-                self.selection_click = (target, self.dragged)
+            allow_copy = self.dragged or self.double_clicked
+            foreground = windows.foreground_window()
+            end_window = windows.window_at(point)
+            target_window = None
+            if foreground == start.window:
+                target_window = start.window
+            elif (foreground and foreground not in (self.hwnd, self.popup.hwnd)
+                  and windows.window_process(foreground) == windows.window_process(start.window)):
+                target_window = foreground
+            elif end_window == start.window:
+                target_window = start.window
+            if target_window is not None:
+                target = Target(point, target_window, start.point)
+                self.selection_click = (target, allow_copy)
                 self.selection_due = monotonic() + SELECTION_INPUT_DELAY
         if screenshot or selection or self.selection_click is not None:
             return

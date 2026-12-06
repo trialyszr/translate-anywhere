@@ -6,6 +6,7 @@ import ctypes as C
 from ctypes import wintypes as W
 import queue
 import threading
+from time import sleep
 
 from shortcuts import DEFAULT_SHORTCUTS, MODIFIERS, Shortcut
 
@@ -61,6 +62,7 @@ foreground_window = declare(user32, "GetForegroundWindow", W.HWND)
 is_window = declare(user32, "IsWindow", W.BOOL, W.HWND)
 _window_thread = declare(user32, "GetWindowThreadProcessId", W.DWORD, W.HWND, C.POINTER(W.DWORD))
 _send_input = declare(user32, "SendInput", W.UINT, W.UINT, C.POINTER(Input), C.c_int)
+_map_virtual_key = declare(user32, "MapVirtualKeyW", W.UINT, W.UINT, W.UINT)
 key_state = declare(user32, "GetAsyncKeyState", W.SHORT, C.c_int)
 monitor_from_point = declare(user32, "MonitorFromPoint", W.HMONITOR, W.POINT, W.DWORD)
 monitor_info = declare(user32, "GetMonitorInfoW", W.BOOL, W.HMONITOR, C.POINTER(MonitorInfo))
@@ -146,16 +148,28 @@ def process_image(pid):
 
 
 def send_copy():
-    control, copy, release = 0x11, ord("C"), 0x0002
-    def event(key, flags=0):
-        return Input(1, InputValue(keyboard=KeyboardInput(key=key, flags=flags)))
+    control, copy, release = 0xA2, ord("C"), 0x0002  # VK_LCONTROL, 'C', KEYEVENTF_KEYUP
+    control_scan = _map_virtual_key(control, 0) or 0x1D
+    copy_scan = _map_virtual_key(copy, 0) or 0x2E
 
-    events = (Input * 4)(event(control), event(copy), event(copy, release), event(control, release))
-    count = _send_input(len(events), events, C.sizeof(Input))
-    if 0 < count < len(events):
-        releases = (Input * 2)(event(copy, release), event(control, release))
-        _send_input(len(releases), releases, C.sizeof(Input))
-    return count >= 2
+    def send_key(key, scan, flags=0):
+        item = Input(1, InputValue(keyboard=KeyboardInput(key=key, scan=scan, flags=flags)))
+        return _send_input(1, C.byref(item), C.sizeof(Input)) == 1
+
+    if not send_key(control, control_scan):
+        return False
+    copy_sent = False
+    try:
+        sleep(0.015)
+        copy_sent = send_key(copy, copy_scan)
+        if copy_sent:
+            sleep(0.015)
+    finally:
+        if copy_sent:
+            send_key(copy, copy_scan, release)
+            sleep(0.010)
+        send_key(control, control_scan, release)
+    return copy_sent
 
 
 def root_window(hwnd):
