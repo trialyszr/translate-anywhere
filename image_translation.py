@@ -14,7 +14,7 @@ from PIL import Image, ImageDraw, ImageEnhance, ImageFont
 Box = tuple[int, int, int, int]
 INPAINT_RADIUS = 3
 FLAT_BG_NOISE = 6.0
-BULLET_START = re.compile(r"^\s*(?:[-•·▪▫◦*+]|\(?\d+[.)]|\(?[a-zA-Z][.)])\s+")
+BULLET_START = re.compile(r"^\s*(?:[-•·▪▫◦*+]\s*|\(?\d+[.)、]\s*|\(?[a-zA-Z][.)]\s+)")
 CJK_CHAR = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]")
 NO_LINE_START = frozenset("，。、；：！？）》】”’,.!?;:)]}")
 
@@ -205,14 +205,47 @@ def _resolve_overlapping_groups(groups):
     return [_rebuild_block(lines) for lines in resolved]
 
 
+def _block_ink_color(pixels, block):
+    """Estimate the dominant foreground RGB color of a block for style-change detection."""
+    x0, y0, x1, y1 = block.bounds
+    img_h, img_w = pixels.shape[:2]
+    left, top = max(0, x0 - 2), max(0, y0 - 2)
+    right, bottom = min(img_w, x1 + 2), min(img_h, y1 + 2)
+    patch = pixels[top:bottom, left:right].astype(np.int16)
+    if not patch.size:
+        return None
+    x, y = x0 - left, y0 - top
+    w, h = x1 - x0, y1 - y0
+    inside = np.s_[y:y + h, x:x + w]
+    border = np.ones(patch.shape[:2], dtype=bool)
+    border[inside] = False
+    bg = np.median(patch[border], axis=0) if border.any() else np.median(patch.reshape(-1, 3), axis=0)
+    dist = np.max(np.abs(patch[inside] - bg), axis=2)
+    ink = dist >= 18
+    if not ink.any():
+        return None
+    strong = patch[inside][ink][dist[ink] >= np.percentile(dist[ink], 60)]
+    return tuple(int(round(c)) for c in np.median(strong, axis=0))
+
+
+def _first_word_width(block):
+    if not block.words:
+        return block.bounds[2] - block.bounds[0]
+    first = min(block.words, key=lambda w: (w[0], w[1]))
+    return max(1, first[2] - first[0])
+
+
 def merge_paragraphs(blocks, pixels=None):
     """Merge consecutive aligned lines belonging to the same paragraph into one TextBlock."""
     if len(blocks) <= 1:
         return list(blocks)
 
     rows = _merge_same_row(blocks)
+    colors = ([_block_ink_color(pixels, block) for block in rows]
+              if pixels is not None else [None] * len(rows))
     groups = []
-    for block in rows:
+    group_colors = []
+    for block, color in zip(rows, colors):
         b_left, b_top, b_right, b_bottom = block.bounds
         b_width = b_right - b_left
         b_height = b_bottom - b_top
@@ -221,6 +254,10 @@ def merge_paragraphs(blocks, pixels=None):
         if not BULLET_START.match(block.text):
             for index in range(len(groups) - 1, -1, -1):
                 prev_lines = groups[index]
+                last_text = prev_lines[-1].text.rstrip()
+                # A line ending with a colon introduces a list or subsection rather than wrapping.
+                if last_text.endswith((":", "：")):
+                    continue
                 last_line = prev_lines[-1].bounds
                 p_left, p_top, p_right, p_bottom = last_line
                 p_width = p_right - p_left
@@ -230,28 +267,42 @@ def merge_paragraphs(blocks, pixels=None):
                 gap = b_top - p_bottom
                 max_h = max(p_height, b_height)
                 min_h = min(p_height, b_height)
-                if gap < -int(0.25 * min_h) or gap > max(8, int(0.65 * max_h)):
+                if gap < -int(0.25 * min_h) or gap > max(8, int(0.60 * max_h)):
                     continue
                 ratio = b_height / p_height
-                if not 0.72 <= ratio <= 1.38:
+                if not 0.78 <= ratio <= 1.28:
                     continue
-                # Must overlap horizontally (same column) and align on left or center.
+                # Different ink colors indicate distinct styled elements (e.g. colored list items).
+                prev_color = group_colors[index]
+                if prev_color is not None and color is not None:
+                    if max(abs(a - b) for a, b in zip(prev_color, color)) > 45:
+                        continue
+                # Must overlap horizontally (same column) and keep tight left alignment
+                # (allow outward first-line paragraph indent, never inward sub-item indentation).
                 overlap = min(p_right, b_right) - max(p_left, b_left)
                 if overlap <= 0:
                     continue
-                left_aligned = abs(b_left - p_left) <= max(24, int(2.2 * p_height))
-                center_aligned = (abs((b_left + b_right) - (p_left + p_right)) <= max(24, int(2.0 * p_height))
-                                  and overlap >= 0.45 * min(p_width, b_width))
-                if not (left_aligned or center_aligned):
+                tol = max(10, int(0.45 * p_height))
+                left_aligned = abs(b_left - p_left) <= tol
+                first_line_indent = (len(prev_lines) == 1
+                                     and 0 < p_left - b_left <= max(36, int(2.2 * p_height))
+                                     and abs(p_right - b_right) <= max(40, int(2.5 * p_height)))
+                center_aligned = (abs((b_left + b_right) - (p_left + p_right)) <= tol
+                                  and overlap >= 0.55 * min(p_width, b_width))
+                if not (left_aligned or first_line_indent or center_aligned):
                     continue
-                # Avoid merging a short heading/label into a much wider body paragraph below it.
+                # Avoid merging a short heading/label into a much wider line below it.
                 prev_word_count = sum(len(item.words) for item in prev_lines)
-                if p_width < 0.45 * b_width and prev_word_count <= 4:
+                if p_width < 0.55 * b_width and prev_word_count <= 4:
                     continue
-                # A short line ending with terminal punctuation usually ends a paragraph or heading.
+                # If the next line's first word would easily fit at the end of the previous line,
+                # the previous line did not wrap (it is a standalone item or end of paragraph).
                 group_max_right = max(item.bounds[2] for item in prev_lines)
-                last_text = prev_lines[-1].text.rstrip()
-                if (last_text.endswith((".", "。", "!", "！", "?", "？", ":", "："))
+                margin_right = max(group_max_right, b_right)
+                first_w = _first_word_width(block)
+                if first_w < (margin_right - p_right) - max(24, int(1.8 * p_height)):
+                    continue
+                if (last_text.endswith((".", "。", "!", "！", "?", "？"))
                         and p_right < group_max_right - max(56, 3 * p_height)):
                     continue
                 if pixels is not None and _has_divider_between(pixels, last_line, block.bounds):
@@ -261,8 +312,11 @@ def merge_paragraphs(blocks, pixels=None):
 
         if merged_index is None:
             groups.append([block])
+            group_colors.append(color)
         else:
             groups[merged_index].append(block)
+            if group_colors[merged_index] is None:
+                group_colors[merged_index] = color
 
     return _resolve_overlapping_groups(groups)
 

@@ -288,3 +288,22 @@ def test_merge_paragraphs_splits_after_short_sentence_ending_line():
     assert len(merged) == 2
     assert merged[0].text == "This is the full first line of paragraph one ending here."
     assert merged[1].text == "Second paragraph starts right below."
+
+
+def test_merge_paragraphs_preserves_colored_indented_and_colon_lists():
+    image = Image.new("RGB", (400, 180), (225, 225, 225))
+    draw = ImageDraw.Draw(image)
+    font = ImageFont.load_default(size=22)
+    items = [
+        ("Three stages:", (20, 15), (30, 30, 30)),
+        ("Recovery", (55, 50), (0, 50, 220)),
+        ("Recrystallization", (55, 85), (200, 50, 0)),
+        ("Grain Growth", (55, 120), (170, 0, 0)),
+    ]
+    blocks = []
+    for text, pos, color in items:
+        draw.text(pos, text, fill=color, font=font)
+        box = draw.textbbox(pos, text, font=font)
+        blocks.append(it.TextBlock(text, box, (box,)))
+    merged = it.merge_paragraphs(blocks, pixels=np.asarray(image))
+    assert [block.text for block in merged] == [text for text, _, _ in items]
