@@ -66,3 +66,13 @@ python packaging/build.py --version 1.0.0
 ```
 
 产物会输出到 `dist/release/`（包含安装包 `Setup.exe`、绿色版 `Portable.zip` 和 `SHA256SUMS.txt`）。推送 `v*` 标签（如 `v1.0.0`）时，[release.yml](.github/workflows/release.yml) 也会在 GitHub Actions 的 Windows 环境中自动跑测试、构建并发布到 GitHub Releases。
+
+## 开源许可与致谢
+
+本项目基于 [MIT License](LICENSE) 开源。
+
+项目使用并感谢以下开源组件与数据：
+- [ECDICT](https://github.com/skywind3000/ECDICT)（MIT）— 离线英汉词典数据
+- [uiautomation](https://github.com/yinkaisheng/Python-UIAutomation-for-Windows)（Apache-2.0）、[pywinrt](https://github.com/pywinrt/pywinrt)（MIT）— Windows 辅助功能与本地 OCR
+- [pystray](https://github.com/moses-palmer/pystray)（LGPL-3.0）— Windows 系统托盘支持
+- [Pillow](https://python-pillow.org/)（MIT-CMU）、[OpenCV](https://opencv.org/)（Apache-2.0）、[NumPy](https://numpy.org/)（BSD-3-Clause）— 截图与译图合成
