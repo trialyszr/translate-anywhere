@@ -230,7 +230,7 @@ def merge_paragraphs(blocks, pixels=None):
                 gap = b_top - p_bottom
                 max_h = max(p_height, b_height)
                 min_h = min(p_height, b_height)
-                if gap < -int(0.25 * min_h) or gap > max(10, int(0.75 * max_h)):
+                if gap < -int(0.25 * min_h) or gap > max(8, int(0.65 * max_h)):
                     continue
                 ratio = b_height / p_height
                 if not 0.72 <= ratio <= 1.38:
@@ -247,6 +247,12 @@ def merge_paragraphs(blocks, pixels=None):
                 # Avoid merging a short heading/label into a much wider body paragraph below it.
                 prev_word_count = sum(len(item.words) for item in prev_lines)
                 if p_width < 0.45 * b_width and prev_word_count <= 4:
+                    continue
+                # A short line ending with terminal punctuation usually ends a paragraph or heading.
+                group_max_right = max(item.bounds[2] for item in prev_lines)
+                last_text = prev_lines[-1].text.rstrip()
+                if (last_text.endswith((".", "。", "!", "！", "?", "？", ":", "："))
+                        and p_right < group_max_right - max(56, 3 * p_height)):
                     continue
                 if pixels is not None and _has_divider_between(pixels, last_line, block.bounds):
                     continue
@@ -428,11 +434,37 @@ def wrap_text(text, font, width, max_lines):
     return lines
 
 
-def _render_at_size(text, size, color, points):
+def _original_layout_metrics(block):
+    """Estimate original line height, multi-line flag, and inter-line spacing from word boxes."""
+    heights = [w[3] - w[1] for w in block.words if w[3] > w[1]]
+    if not heights:
+        line_h = max(1, block.bounds[3] - block.bounds[1])
+        return line_h, False, None
+    line_h = max(1, int(round(float(np.median(heights)))))
+    block_h = block.bounds[3] - block.bounds[1]
+    if block_h <= line_h * 1.6:
+        return line_h, False, None
+    ordered = sorted(block.words, key=lambda w: ((w[1] + w[3]) // 2, w[0]))
+    row_spans = []
+    for w in ordered:
+        center = (w[1] + w[3]) // 2
+        if row_spans and row_spans[-1][0] - line_h * 0.35 <= center <= row_spans[-1][1] + line_h * 0.35:
+            row_spans[-1] = (min(row_spans[-1][0], w[1]), max(row_spans[-1][1], w[3]))
+        else:
+            row_spans.append((w[1], w[3]))
+    if len(row_spans) < 2:
+        return line_h, False, None
+    gaps = [max(1, row_spans[i + 1][0] - row_spans[i][1]) for i in range(len(row_spans) - 1)]
+    return line_h, True, max(2, int(round(float(np.median(gaps)))))
+
+
+def _render_at_size(text, size, color, points, *, line_spacing=None, valign="center"):
     width, height = size
     font = image_font(points)
-    spacing = max(1, points // 8)
-    lines = wrap_text(text, font, width, max(1, height // max(1, points - spacing)))
+    spacing = max(1, points // 8) if line_spacing is None else max(1, line_spacing)
+    line_step = max(1, points + spacing)
+    max_lines = max(1, (height + spacing) // line_step + 1)
+    lines = wrap_text(text, font, width, max_lines)
     if not lines:
         return None
     layer = Image.new("RGBA", size)
@@ -440,25 +472,30 @@ def _render_at_size(text, size, color, points):
     layout = "\n".join(lines)
     x0, y0, x1, y1 = draw.multiline_textbbox((0, 0), layout, font=font, spacing=spacing)
     if x1 - x0 <= width and y1 - y0 <= height:
-        draw.multiline_text((-x0, (height - (y1 - y0)) // 2 - y0), layout,
-                            fill=(*color, 255), font=font, spacing=spacing)
+        offset_y = -y0 if valign == "top" else (height - (y1 - y0)) // 2 - y0
+        draw.multiline_text((-x0, offset_y), layout, fill=(*color, 255), font=font, spacing=spacing)
         return layer
     return None
 
 
-def render_block(text, size, color):
+def render_block(text, size, color, *, max_points=None, line_spacing=None, valign="center"):
     width, height = size
     if width <= 0 or height <= 0:
         return None
     smallest = min(7, max(1, height // 2))
     largest = min(height + 2, 120)
+    if max_points is not None:
+        largest = min(largest, max(smallest, max_points))
     if smallest > largest:
         return None
     best = None
     low, high = smallest, largest
     while low <= high:
         mid = (low + high) // 2
-        layer = _render_at_size(text, size, color, mid)
+        spacing = line_spacing if (line_spacing is not None and mid == largest) else None
+        layer = _render_at_size(text, size, color, mid, line_spacing=spacing, valign=valign)
+        if layer is None and spacing is not None:
+            layer = _render_at_size(text, size, color, mid, line_spacing=None, valign=valign)
         if layer is not None:
             best = layer
             low = mid + 1
@@ -492,7 +529,7 @@ def _expanded_bounds(pixels, block_index, blocks, background):
     return (left, top, right + usable, bottom)
 
 
-def _render_pill_fallback(pixels, bounds, text):
+def _render_pill_fallback(pixels, bounds, text, *, max_points=None):
     """Render a compact translucent pill when text overflows or background is too noisy to erase."""
     img_h, img_w = pixels.shape[:2]
     left, top, right, bottom = bounds
@@ -512,13 +549,13 @@ def _render_pill_fallback(pixels, bounds, text):
     box_h = max(bottom - top, min(img_h - top, max(24, (bottom - top) + 12)))
     inner_w = max(1, box_w - 2 * pad_x)
     inner_h = max(1, box_h - 2 * pad_y)
-    text_layer = render_block(text, (inner_w, inner_h), ink)
+    text_layer = render_block(text, (inner_w, inner_h), ink, max_points=max_points)
     if text_layer is None:
         box_w = max(1, img_w - left)
         box_h = max(1, min(img_h - top, max(box_h * 2, 48)))
         inner_w = max(1, box_w - 2 * pad_x)
         inner_h = max(1, box_h - 2 * pad_y)
-        text_layer = render_block(text, (inner_w, inner_h), ink)
+        text_layer = render_block(text, (inner_w, inner_h), ink, max_points=max_points)
     if text_layer is None:
         return None
 
@@ -603,8 +640,12 @@ def compose_translation(image, blocks, translations):
         else:
             words = []
 
+        line_h, is_multiline, orig_spacing = _original_layout_metrics(block)
+        max_points = max(8, round(line_h * 1.15))
+        valign = "top" if is_multiline else "center"
+
         if not words:
-            pill = _render_pill_fallback(pixels, block.bounds, translation)
+            pill = _render_pill_fallback(pixels, block.bounds, translation, max_points=max_points)
             if pill is not None and not any(_boxes_overlap(pill[1], placed) for placed in occupied):
                 pill_layers.append(pill)
                 occupied.append(pill[1])
@@ -612,16 +653,18 @@ def compose_translation(image, blocks, translations):
 
         left, top, right, bottom = block.bounds
         draw_bounds = block.bounds
-        layer = render_block(translation, (right - left, bottom - top), block_color)
+        layer = render_block(translation, (right - left, bottom - top), block_color,
+                             max_points=max_points, line_spacing=orig_spacing, valign=valign)
         if layer is None:
             expanded = _expanded_bounds(pixels, index, blocks, block_bg)
             if expanded is not None and not any(_boxes_overlap(expanded, placed) for placed in occupied):
                 e_left, e_top, e_right, e_bottom = expanded
-                layer = render_block(translation, (e_right - e_left, e_bottom - e_top), block_color)
+                layer = render_block(translation, (e_right - e_left, e_bottom - e_top), block_color,
+                                     max_points=max_points, line_spacing=orig_spacing, valign=valign)
                 if layer is not None:
                     draw_bounds = expanded
         if layer is None:
-            pill = _render_pill_fallback(pixels, block.bounds, translation)
+            pill = _render_pill_fallback(pixels, block.bounds, translation, max_points=max_points)
             if pill is not None and not any(_boxes_overlap(pill[1], placed) for placed in occupied):
                 pill_layers.append(pill)
                 occupied.append(pill[1])

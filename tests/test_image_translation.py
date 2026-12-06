@@ -253,3 +253,38 @@ def test_wrap_text_avoids_leading_closing_punctuation(font):
     lines = it.wrap_text(text, font, width, 4)
     assert lines is not None and len(lines) >= 2
     assert not lines[1].startswith("）")
+
+
+def test_multiline_paragraph_keeps_original_font_scale_and_top_alignment():
+    # A 4-line paragraph with 14px original words translated into a short single line
+    # must stay near 14px height and top-aligned rather than inflating to fill 90px height.
+    image = Image.new("RGB", (320, 130), "white")
+    draw = ImageDraw.Draw(image)
+    font = ImageFont.load_default(size=14)
+    words = []
+    for row in range(4):
+        y = 15 + row * 22
+        draw.text((20, y), "original english line", fill="black", font=font)
+        words.append(draw.textbbox((20, y), "original english line", font=font))
+    bounds = (min(w[0] for w in words), min(w[1] for w in words),
+              max(w[2] for w in words), max(w[3] for w in words))
+    block = it.TextBlock("original english text", bounds, tuple(words))
+
+    result = it.compose_translation(image, [block], ["简短译文"])
+    arr = np.asarray(result)
+    dark = np.argwhere(arr.min(axis=2) < 120)
+    assert len(dark)
+    # Rendered text stays near the top of the paragraph and does not inflate into the bottom half.
+    assert dark[:, 0].min() <= bounds[1] + 6
+    assert dark[:, 0].max() < bounds[1] + 35
+
+
+def test_merge_paragraphs_splits_after_short_sentence_ending_line():
+    # Paragraph 1 ends with a short line finishing with a period; Paragraph 2 starts right below.
+    p1_l1 = it.TextBlock("This is the full first line of paragraph one", (20, 10, 320, 26), ((20, 10, 320, 26),))
+    p1_l2 = it.TextBlock("ending here.", (20, 30, 110, 46), ((20, 30, 110, 46),))
+    p2_l1 = it.TextBlock("Second paragraph starts right below.", (20, 52, 310, 68), ((20, 52, 310, 68),))
+    merged = it.merge_paragraphs([p1_l1, p1_l2, p2_l1])
+    assert len(merged) == 2
+    assert merged[0].text == "This is the full first line of paragraph one ending here."
+    assert merged[1].text == "Second paragraph starts right below."
