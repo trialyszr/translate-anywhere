@@ -773,7 +773,7 @@ class App:
                 target = Target(point, start.window, start.point)
                 self.selection_click = (target, self.dragged)
                 self.selection_due = monotonic() + SELECTION_INPUT_DELAY
-        if selection or self.selection_click is not None:
+        if screenshot or selection or self.selection_click is not None:
             return
         if self.waiting_for_translation:
             if distance(self.active.target.point, point) <= PENDING_RESULT_RADIUS:
