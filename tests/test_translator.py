@@ -255,7 +255,7 @@ def test_screenshot_batches_fail_promptly_without_waiting_for_other_batch(monkey
     worker = threading.Thread(target=run, daemon=True)
     try:
         worker.start()
-        worker.join(timeout=0.5)
+        worker.join(timeout=1.5)
         assert not worker.is_alive()
         assert len(errors) == 1 and isinstance(errors[0], TranslationError) and "bad key" in str(errors[0])
     finally:

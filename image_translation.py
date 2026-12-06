@@ -16,6 +16,7 @@ INPAINT_RADIUS = 3
 FLAT_BG_NOISE = 6.0
 BULLET_START = re.compile(r"^\s*(?:[-•·▪▫◦*+]|\(?\d+[.)]|\(?[a-zA-Z][.)])\s+")
 CJK_CHAR = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]")
+NO_LINE_START = frozenset("，。、；：！？）》】”’,.!?;:)]}")
 
 
 @dataclass(frozen=True)
@@ -92,13 +93,126 @@ def _join_block_texts(first, second):
     return f"{left} {right}"
 
 
+def _boxes_overlap(first, second, margin=0):
+    return (first[0] < second[2] + margin and second[0] < first[2] + margin
+            and first[1] < second[3] + margin and second[1] < first[3] + margin)
+
+
+def _overlap_area(first, second):
+    width = min(first[2], second[2]) - max(first[0], second[0])
+    height = min(first[3], second[3]) - max(first[1], second[1])
+    return width * height if width > 0 and height > 0 else 0
+
+
+def _union_box(first, second):
+    return (
+        min(first[0], second[0]),
+        min(first[1], second[1]),
+        max(first[2], second[2]),
+        max(first[3], second[3]),
+    )
+
+
+def _merge_same_row(blocks):
+    """Join horizontally adjacent fragments on the same line (e.g. from split or recovered OCR)."""
+    ordered = sorted(blocks, key=lambda b: ((b.bounds[1] + b.bounds[3]) // 2, b.bounds[0]))
+    merged = []
+    for block in ordered:
+        b_left, b_top, b_right, b_bottom = block.bounds
+        b_height = b_bottom - b_top
+        best_index = None
+        best_gap = None
+        for index, existing in enumerate(merged):
+            e_left, e_top, e_right, e_bottom = existing.bounds
+            e_height = e_bottom - e_top
+            if e_height <= 0 or b_height <= 0:
+                continue
+            v_overlap = min(e_bottom, b_bottom) - max(e_top, b_top)
+            if v_overlap < 0.45 * min(e_height, b_height):
+                continue
+            if not 0.65 <= b_height / e_height <= 1.55:
+                continue
+            b_area = max(1, (b_right - b_left) * b_height)
+            e_area = max(1, (e_right - e_left) * e_height)
+            if _overlap_area(block.bounds, existing.bounds) >= 0.35 * min(b_area, e_area):
+                # Duplicate OCR fragment on the same row: keep the wider block and drop the duplicate.
+                if (b_right - b_left) > (e_right - e_left):
+                    merged[index] = block
+                best_index = -1
+                break
+            gap = max(b_left - e_right, e_left - b_right)
+            if gap > max(20, int(2.6 * max(e_height, b_height))):
+                continue
+            if best_gap is None or gap < best_gap:
+                best_index = index
+                best_gap = gap
+        if best_index == -1:
+            continue
+        if best_index is None:
+            merged.append(block)
+        else:
+            existing = merged[best_index]
+            if b_left >= existing.bounds[0]:
+                text = _join_block_texts(existing.text, block.text)
+                words = existing.words + block.words
+            else:
+                text = _join_block_texts(block.text, existing.text)
+                words = block.words + existing.words
+            merged[best_index] = TextBlock(text, _union_box(existing.bounds, block.bounds), words)
+    return sorted(merged, key=lambda b: (b.bounds[1], b.bounds[0]))
+
+
+def _rebuild_block(lines):
+    ordered = sorted(lines, key=lambda item: (item.bounds[1], item.bounds[0]))
+    text = ordered[0].text
+    bounds = ordered[0].bounds
+    words = list(ordered[0].words)
+    for item in ordered[1:]:
+        text = _join_block_texts(text, item.text)
+        bounds = _union_box(bounds, item.bounds)
+        words.extend(item.words)
+    return TextBlock(text, bounds, tuple(words))
+
+
+def _resolve_overlapping_groups(groups):
+    """Ensure no two output paragraph blocks have overlapping bounds."""
+    resolved = []
+    for lines in groups:
+        block = _rebuild_block(lines)
+        absorbed = False
+        for index, existing_lines in enumerate(resolved):
+            existing = _rebuild_block(existing_lines)
+            if not _boxes_overlap(block.bounds, existing.bounds):
+                continue
+            smaller_area = min(
+                (block.bounds[2] - block.bounds[0]) * (block.bounds[3] - block.bounds[1]),
+                (existing.bounds[2] - existing.bounds[0]) * (existing.bounds[3] - existing.bounds[1]),
+            )
+            if smaller_area <= 0 or _overlap_area(block.bounds, existing.bounds) < 0.15 * smaller_area:
+                continue
+            # Check whether this block is a duplicate OCR fragment of already-covered words.
+            duplicate_words = sum(
+                1 for w in block.words
+                if any(_overlap_area(w, ew) >= 0.35 * ((w[2] - w[0]) * (w[3] - w[1])) for ew in existing.words)
+            )
+            if duplicate_words * 2 < len(block.words):
+                # Missed non-duplicate fragment inside the paragraph box: fold into reading order.
+                resolved[index] = existing_lines + lines
+            absorbed = True
+            break
+        if not absorbed:
+            resolved.append(lines)
+    return [_rebuild_block(lines) for lines in resolved]
+
+
 def merge_paragraphs(blocks, pixels=None):
     """Merge consecutive aligned lines belonging to the same paragraph into one TextBlock."""
     if len(blocks) <= 1:
         return list(blocks)
 
+    rows = _merge_same_row(blocks)
     groups = []
-    for block in blocks:
+    for block in rows:
         b_left, b_top, b_right, b_bottom = block.bounds
         b_width = b_right - b_left
         b_height = b_bottom - b_top
@@ -106,7 +220,8 @@ def merge_paragraphs(blocks, pixels=None):
 
         if not BULLET_START.match(block.text):
             for index in range(len(groups) - 1, -1, -1):
-                prev_block, last_line = groups[index]
+                prev_lines = groups[index]
+                last_line = prev_lines[-1].bounds
                 p_left, p_top, p_right, p_bottom = last_line
                 p_width = p_right - p_left
                 p_height = p_bottom - p_top
@@ -130,7 +245,8 @@ def merge_paragraphs(blocks, pixels=None):
                 if not (left_aligned or center_aligned):
                     continue
                 # Avoid merging a short heading/label into a much wider body paragraph below it.
-                if p_width < 0.45 * b_width and len(prev_block.words) <= 4:
+                prev_word_count = sum(len(item.words) for item in prev_lines)
+                if p_width < 0.45 * b_width and prev_word_count <= 4:
                     continue
                 if pixels is not None and _has_divider_between(pixels, last_line, block.bounds):
                     continue
@@ -138,23 +254,11 @@ def merge_paragraphs(blocks, pixels=None):
                 break
 
         if merged_index is None:
-            groups.append([block, block.bounds])
+            groups.append([block])
         else:
-            prev_block, _ = groups[merged_index]
-            bounds = (
-                min(prev_block.bounds[0], b_left),
-                min(prev_block.bounds[1], b_top),
-                max(prev_block.bounds[2], b_right),
-                max(prev_block.bounds[3], b_bottom),
-            )
-            merged = TextBlock(
-                _join_block_texts(prev_block.text, block.text),
-                bounds,
-                prev_block.words + block.words,
-            )
-            groups[merged_index] = [merged, block.bounds]
+            groups[merged_index].append(block)
 
-    return [item[0] for item in groups]
+    return _resolve_overlapping_groups(groups)
 
 
 def protect_block_rules(pixels, bounds, structure):
@@ -313,7 +417,10 @@ def wrap_text(text, font, width, max_lines):
             if end == 0:
                 return None
             split = remaining.rfind(" ", 0, end + 1)
-            end = split if split > 0 else end
+            if split > 0:
+                end = split
+            elif end < len(remaining) and remaining[end] in NO_LINE_START and end > 1:
+                end -= 1
             lines.append(remaining[:end].rstrip())
             remaining = remaining[end:].lstrip()
         if remaining:
@@ -471,10 +578,13 @@ def compose_translation(image, blocks, translations):
     solid_fills = []
     layers = []
     pill_layers = []
+    occupied = []
     inpaint_heights = []
 
     for index, (block, translation) in enumerate(zip(blocks, translations, strict=True)):
         if translation == block.text:
+            continue
+        if any(_boxes_overlap(block.bounds, placed) for placed in occupied):
             continue
         analyzed = [_analyze_word(pixels, bounds) for bounds in block.words]
         valid = [item for item in analyzed if item is not None]
@@ -495,8 +605,9 @@ def compose_translation(image, blocks, translations):
 
         if not words:
             pill = _render_pill_fallback(pixels, block.bounds, translation)
-            if pill is not None:
+            if pill is not None and not any(_boxes_overlap(pill[1], placed) for placed in occupied):
                 pill_layers.append(pill)
+                occupied.append(pill[1])
             continue
 
         left, top, right, bottom = block.bounds
@@ -504,18 +615,20 @@ def compose_translation(image, blocks, translations):
         layer = render_block(translation, (right - left, bottom - top), block_color)
         if layer is None:
             expanded = _expanded_bounds(pixels, index, blocks, block_bg)
-            if expanded is not None:
+            if expanded is not None and not any(_boxes_overlap(expanded, placed) for placed in occupied):
                 e_left, e_top, e_right, e_bottom = expanded
                 layer = render_block(translation, (e_right - e_left, e_bottom - e_top), block_color)
                 if layer is not None:
                     draw_bounds = expanded
         if layer is None:
             pill = _render_pill_fallback(pixels, block.bounds, translation)
-            if pill is not None:
+            if pill is not None and not any(_boxes_overlap(pill[1], placed) for placed in occupied):
                 pill_layers.append(pill)
+                occupied.append(pill[1])
             continue
 
         layers.append((layer, draw_bounds))
+        occupied.append(draw_bounds)
         protect_block_rules(pixels, block.bounds, structure)
         for item in words:
             rx0, ry0, rx1, ry1 = item.region

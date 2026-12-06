@@ -214,3 +214,42 @@ def test_render_loading_overlay_preserves_size_and_dims_image():
     # Very small screenshots should not crash.
     tiny = Image.new("RGB", (16, 12), "white")
     assert it.render_loading_overlay(tiny).size == tiny.size
+
+
+def test_merge_paragraphs_rejoins_split_row_and_drops_overlapping_duplicates():
+    # Reproduce the MIT License scenario: line 2 split into left and right fragments
+    # plus a duplicate cropped fragment overlapping line 3's right side.
+    line1 = it.TextBlock("THE SOFTWARE IS PROVIDED AS IS", (20, 10, 420, 28), ((20, 10, 420, 28),))
+    line2_left = it.TextBlock("FITNESS AND NONINFRINGEMENT.", (20, 34, 280, 52), ((20, 34, 280, 52),))
+    line2_right = it.TextBlock("IN NO EVENT SHALL", (305, 34, 420, 52), ((305, 34, 420, 52),))
+    line3 = it.TextBlock("AUTHORS BE LIABLE FOR DAMAGES", (20, 58, 420, 76), ((20, 58, 420, 76),))
+    dup = it.TextBlock("DAPA GES", (340, 59, 418, 75), ((340, 59, 418, 75),))
+
+    merged = it.merge_paragraphs([line1, line2_left, line2_right, line3, dup])
+    assert len(merged) == 1
+    assert "NONINFRINGEMENT. IN NO EVENT SHALL" in merged[0].text
+    assert "DAPA GES" not in merged[0].text
+
+
+def test_compose_translation_never_draws_overlapping_blocks():
+    image = Image.new("RGB", (300, 100), "white")
+    draw = ImageDraw.Draw(image)
+    font = ImageFont.load_default(size=18)
+    draw.text((20, 20), "Outer block text", fill="black", font=font)
+    outer = draw.textbbox((20, 20), "Outer block text", font=font)
+    inner = (outer[0] + 40, outer[1], outer[2], outer[3])
+    blocks = [
+        it.TextBlock("Outer block text", outer, (outer,)),
+        it.TextBlock("Duplicate inner", inner, (inner,)),
+    ]
+    single = it.compose_translation(image, [blocks[0]], ["外层译文"])
+    both = it.compose_translation(image, blocks, ["外层译文", "不应重叠绘制"])
+    assert (np.asarray(single) == np.asarray(both)).all()
+
+
+def test_wrap_text_avoids_leading_closing_punctuation(font):
+    text = "测试文档文件（本软件）副本"
+    width = int(font.getlength("测试文档文件（本软件")) + 1
+    lines = it.wrap_text(text, font, width, 4)
+    assert lines is not None and len(lines) >= 2
+    assert not lines[1].startswith("）")

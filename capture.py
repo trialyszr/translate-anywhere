@@ -334,7 +334,7 @@ async def screenshot_ocr(image, language, top=0, left=0, engine=None):
                 previous = groups[-1][-1][1]
                 gap = max(box[0] - previous[2], previous[0] - box[2])
                 # OCR can combine distant labels on the same row into one line.
-                if gap > 1.5 * max(box[3] - box[1], previous[3] - previous[1]):
+                if gap > 2.5 * max(box[3] - box[1], previous[3] - previous[1]):
                     groups.append([])
             groups[-1].append((word.text, box))
         for group in groups:
@@ -391,12 +391,23 @@ async def recognize_screenshot(image, language):
         pad_x = max(8, (bottom - top) // 2)
         x_start, x_end = max(0, col_left - pad_x), min(image.width, col_right + pad_x)
         y_start, y_end = max(0, top - pad_y), min(image.height, bottom + pad_y)
+        for block in blocks:
+            b_left, b_top, b_right, b_bottom = block.bounds
+            if b_left < x_end and x_start < b_right:
+                if b_bottom <= top:
+                    y_start = max(y_start, b_bottom)
+                elif b_top >= bottom:
+                    y_end = min(y_end, b_top)
+        if x_end - x_start < 4 or y_end - y_start < 4:
+            continue
         crop = image.crop((x_start, y_start, x_end, y_end))
         candidates = await screenshot_ocr(crop, language, top=y_start, left=x_start, engine=engine)
         for candidate in candidates:
             center_y = (candidate.bounds[1] + candidate.bounds[3]) // 2
             if (top <= center_y < bottom and any(char.isalnum() for char in candidate.text)
-                    and not any(overlaps(candidate.bounds, block.bounds) for block in blocks)):
+                    and not any(overlaps(candidate.bounds, block.bounds) for block in blocks)
+                    and not any(overlaps(cw, bw) for cw in candidate.words
+                                for block in blocks for bw in block.words)):
                 index = next((i for i, block in enumerate(blocks) if block.bounds[1] > center_y), len(blocks))
                 blocks.insert(index, candidate)
     return blocks
