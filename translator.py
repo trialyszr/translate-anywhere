@@ -7,7 +7,7 @@ from http.client import IncompleteRead
 import json
 import os
 from pathlib import Path
-from queue import SimpleQueue
+from queue import Empty, SimpleQueue
 import re
 import textwrap
 from threading import Lock, Thread
@@ -16,7 +16,6 @@ import urllib.parse
 import urllib.request
 
 from shortcuts import DEFAULT_SHORTCUTS, HoverShortcut, Shortcut
-from windows import decrypt_key, encrypt_key
 
 SETTINGS_PATH = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Translater" / "settings.json"
 TEXT_LIMIT = 5000
@@ -26,6 +25,7 @@ SCREENSHOT_BATCH_CHARS = 850
 SCREENSHOT_BATCH_BLOCKS = 16
 SCREENSHOT_PARALLEL_BATCHES = 2
 SCREENSHOT_API_TIMEOUT = 40
+SCREENSHOT_CANCEL_POLL = 0.05
 SCREENSHOT_SPLIT_LIMIT = 3
 HAN_TEXT = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U000323af]+")
 PART_OF_SPEECH_PREFIX = r"(?:adj|adv|aux|art|conj|det|interj|num|pron|prep|n|v|vi|vt)\.[ \t]+(?=\S)"
@@ -126,6 +126,8 @@ class Settings:
         elif settings.get("hover") == "tap":
             settings["hover"] = defaults.hover
         if content.get("encrypted_api_key"):
+            # Imported on demand so the pure settings logic can be tested off Windows.
+            from windows import decrypt_key
             settings["api_key"] = decrypt_key(content["encrypted_api_key"])
         result = cls(**settings)
         result.validate()
@@ -136,6 +138,7 @@ class Settings:
         content = asdict(self)
         content.pop("api_key")
         if self.api_key:
+            from windows import encrypt_key
             content["encrypted_api_key"] = encrypt_key(self.api_key)
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_suffix(".tmp")
@@ -263,7 +266,6 @@ def translate_screenshot_batches(batches, settings, instructions, still_active):
     parallel = SCREENSHOT_PARALLEL_BATCHES
     running = 0
     translated = {}
-    failure = None
 
     def request_batch(batch, splits):
         try:
@@ -276,18 +278,25 @@ def translate_screenshot_batches(batches, settings, instructions, still_active):
         else:
             finished.put((batch, splits, result, None))
 
-    while pending or running:
-        while pending and running < parallel and still_active() and failure is None:
+    while (pending or running) and still_active():
+        while pending and running < parallel and still_active():
             batch, splits = pending.popleft()
-            # A closing app must not have to wait for a network request to finish.
+            # A closing app or cancelled screenshot must not wait for in-flight requests.
             Thread(target=request_batch, args=(batch, splits), daemon=True).start()
             running += 1
         if not running:
             break
-        batch, splits, result, error = finished.get()
+        while still_active():
+            try:
+                batch, splits, result, error = finished.get(timeout=SCREENSHOT_CANCEL_POLL)
+                break
+            except Empty:
+                continue
+        else:
+            return None
         running -= 1
-        if not still_active() or failure is not None:
-            continue
+        if not still_active():
+            return None
         if error is None:
             translated.update(result)
         elif isinstance(error, TranslationRateLimited) and parallel > 1:
@@ -299,12 +308,10 @@ def translate_screenshot_batches(batches, settings, instructions, still_active):
             pending.appendleft((dict(entries[middle:]), splits + 1))
             pending.appendleft((dict(entries[:middle]), splits + 1))
         else:
-            failure = error
+            raise error
 
     if not still_active():
         return None
-    if failure is not None:
-        raise failure
     return translated
 
 

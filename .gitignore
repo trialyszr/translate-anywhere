@@ -1,3 +1,5 @@
 __pycache__/
 .venv/
 .agent/
+.venv-wsl/
+.pytest_cache/

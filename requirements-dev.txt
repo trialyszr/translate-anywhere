@@ -1,0 +1,3 @@
+# Runtime dependencies (Windows-only packages are skipped elsewhere) plus test tools.
+-r requirements.txt
+pytest>=8,<10

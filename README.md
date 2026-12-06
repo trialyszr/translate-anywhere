@@ -31,3 +31,15 @@ Windows 10/11 桌面取词、选中文本和截图翻译。双击 [start.bat](st
 请求使用 `POST`，原文位于 `messages` 的用户消息中，程序从 `choices[0].message.content` 读取译文。每次请求最多 5,000 字符。OCR 在本机完成，发送给配置的 API 的是提取出的文字和翻译指令。
 
 设置保存在 `%LOCALAPPDATA%\Translater\settings.json`，填写的密钥用当前 Windows 用户的 DPAPI 加密。如果 OCR 下拉框里缺少所需语言，请在 Windows 的「时间和语言」设置里安装相应的语言和 OCR 功能。
+
+## 开发与测试
+
+单元测试覆盖快捷键解析、设置读写、翻译请求与缓存、截图分批和译图合成，可以在 Linux / WSL 下运行。依赖 Windows UI Automation 和 OCR 的部分只在 Windows 上测试。
+
+```bash
+python3 -m venv .venv-wsl          # 系统没有 ensurepip 时，加 --without-pip 并用 get-pip.py 安装 pip
+.venv-wsl/bin/python -m pip install -r requirements-dev.txt
+.venv-wsl/bin/python -m pytest
+```
+
+Windows 上可以直接复用启动器创建的环境：`.venv\Scripts\python -m pip install -r requirements-dev.txt`，然后运行 `.venv\Scripts\python -m pytest`。
