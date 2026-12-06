@@ -225,6 +225,54 @@ class SelectionReader:
             self.target = self.read_source = None
         return Selection(target, text)
 
+    def read_once(self, target, clipboard_window, is_current, *, wait_keys=()):
+        """Read the current foreground selection on demand and track it for dismissal."""
+        if target is None or foreground_window() != target.window or not is_current():
+            return None
+        try:
+            if password_edit_at(target.point):
+                return None
+            result = find_selection(target)
+            if result is not None and is_current() and foreground_window() == target.window:
+                text, self.read_source = result
+                self.target = target
+                return Selection(target, text)
+        except PasswordField:
+            return None
+        except COMError:
+            pass
+        if not is_current() or foreground_window() != target.window:
+            return None
+        try:
+            text = copy_selection(target.window, clipboard_window, is_current, TEXT_LIMIT,
+                                  wait_for_release=1.0, wait_keys=wait_keys)
+        except ClipboardError as error:
+            raise CaptureError(str(error)) from error
+        if text and is_current():
+            self.target = target
+            self.read_source = None
+            return Selection(target, text, uses_clipboard=True)
+        return None
+
+    def check_active(self, target, recheck_clipboard, clipboard_window, is_current):
+        """Check whether the currently tracked selection still exists."""
+        if self.target is None or not is_current():
+            return None
+        if self.read_source is not None:
+            return self.read_existing(is_current)
+        if not is_window(self.target.window):
+            return self.read_existing(is_current, clipboard_empty=True)
+        if (recheck_clipboard and target is not None
+                and target.window == self.target.window
+                and foreground_window() == target.window):
+            try:
+                text = copy_selection(target.window, clipboard_window, is_current, TEXT_LIMIT)
+            except ClipboardError as error:
+                raise CaptureError(str(error)) from error
+            if text == "":
+                return self.read_existing(is_current, clipboard_empty=True)
+        return None
+
 
 async def recognize(image, language):
     engine = OcrEngine.try_create_from_language(Language(language)) if language else (

@@ -116,13 +116,21 @@ def restore_formats(formats):
         raise ClipboardError("剪贴板中有部分内容未能恢复。")
 
 
-def copy_selection(window, clipboard_window, still_active, limit):
+def copy_selection(window, clipboard_window, still_active, limit, *, wait_for_release=0.0, wait_keys=()):
     """Return copied text, an empty selection, or None if the check could not finish."""
+    blocked_keys = (*MODIFIERS_OR_BUTTONS, *wait_keys)
+
     def can_copy():
         return (still_active() and windows.foreground_window() == window
-                and not any(windows.key_down(key) for key in MODIFIERS_OR_BUTTONS))
+                and not any(windows.key_down(key) for key in blocked_keys))
 
-    if not can_copy():
+    if wait_for_release > 0:
+        release_deadline = monotonic() + wait_for_release
+        while not can_copy():
+            if not still_active() or windows.foreground_window() != window or monotonic() >= release_deadline:
+                return None
+            sleep(0.02)
+    elif not can_copy():
         return None
     source_process = windows.window_process(window)
     if not source_process:

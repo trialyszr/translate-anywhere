@@ -3,3 +3,4 @@ __pycache__/
 .agent/
 .venv-wsl/
 .pytest_cache/
+Localdict/

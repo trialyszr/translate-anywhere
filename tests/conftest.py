@@ -1,15 +1,17 @@
 import pytest
 
+import dictionary
 import translator
 
 
 @pytest.fixture(autouse=True)
 def isolated_translator(monkeypatch):
-    """Keep the module-level cache and the API key variable from leaking between tests."""
+    """Keep module-level state from leaking between tests."""
     monkeypatch.delenv("TRANSLATE_ANYWHERE_API_KEY", raising=False)
     translator.translation_cache.clear()
     yield
     translator.translation_cache.clear()
+    dictionary.default_dictionary.close()
 
 
 @pytest.fixture

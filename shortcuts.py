@@ -15,6 +15,7 @@ KEY_MODIFIERS.update({0xA0: 0x0004, 0xA1: 0x0004, 0xA2: 0x0002, 0xA3: 0x0002,
                       0xA4: 0x0001, 0xA5: 0x0001})
 
 HOVER_MOUSE_BUTTONS = {"Mouse4": 0x05, "Mouse5": 0x06}
+MOUSE_BUTTON_NAMES = {key: name for name, key in HOVER_MOUSE_BUTTONS.items()}
 HOVER_MOUSE_CODES = {name.lower(): key for name, key in HOVER_MOUSE_BUTTONS.items()}
 
 KEYS = {
@@ -38,6 +39,7 @@ KEY_CODES.update({"escape": KEYS["Esc"], "return": KEYS["Enter"],
 DEFAULT_SHORTCUTS = {
     "screenshot_hotkey": "Ctrl + Alt + D",
     "clipboard_hotkey": "Ctrl + Shift + Y",
+    "selection_hotkey": "Ctrl + Alt",
     "hover_modifier": "Alt",
     "dismiss_hotkey": "Esc",
 }
@@ -75,6 +77,12 @@ class HoverShortcut:
             return cls(modifier_flags(names))
         except ValueError:
             raise ValueError("请使用 Ctrl、Alt、Shift、Win 的组合，或单独使用鼠标侧键。") from None
+
+    @property
+    def label(self):
+        if self.mouse_button is not None:
+            return MOUSE_BUTTON_NAMES[self.mouse_button]
+        return modifier_label(self.modifiers)
 
 
 @dataclass(frozen=True)

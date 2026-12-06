@@ -3,7 +3,7 @@
 from dataclasses import asdict
 import re
 import tkinter as tk
-from tkinter import font, ttk
+from tkinter import filedialog, font, ttk
 
 from PIL import ImageTk
 
@@ -19,8 +19,9 @@ BORDER = "#b8c8dc"
 FONT = "Microsoft YaHei UI"
 HEADWORD_FONT = "Georgia"
 HOVER_MODES = {"按住快捷键悬停": "alt", "直接悬停": "always"}
+SELECTION_MODES = {"选中后自动翻译": "auto", "选中后按快捷键翻译": "hotkey"}
 CJK_TEXT = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
-SHORTCUT_HINT = "点击后直接按键。悬停取词也可按住鼠标侧键录入。"
+SHORTCUT_HINT = "点击后直接按键。悬停取词和选中文本翻译也支持录入鼠标侧键。"
 # Tk reports these modifiers in the state of each Windows key event.
 TK_MODIFIER_MASKS = {"Shift": 0x0001, "Ctrl": 0x0004, "Alt": 0x20000}
 WIN_MODIFIER, WIN_KEYS = MODIFIERS["Win"]
@@ -102,7 +103,7 @@ class ShortcutRecorder(ttk.Button):
         if self.hover:
             self.held_modifiers = 0
             self.configure(text="请按下快捷键…")
-            self.hint.set("悬停取词可使用 Ctrl、Alt、Shift、Win 或单个鼠标侧键。")
+            self.hint.set("可使用 Ctrl、Alt、Shift、Win 的组合，或单独使用鼠标侧键。")
             return
         try:
             label = Shortcut.from_keys(key, flags, global_key=self.global_key).label
@@ -117,8 +118,10 @@ class ShortcutRecorder(ttk.Button):
 
 
 class SettingsView:
-    def __init__(self, root, settings, languages, save, test, clipboard):
+    def __init__(self, root, settings, languages, save, test, clipboard,
+                 import_dict=None, download_dict=None):
         self.root = root
+        self._import_dict = import_dict
         root.title(f"{windows.APP_NAME} · 设置")
         root.configure(background=BACKGROUND)
         default_font = font.nametofont("TkDefaultFont")
@@ -156,6 +159,9 @@ class SettingsView:
             row=4, column=1, sticky="w", pady=(3, 0))
 
         self.hover_label = tk.StringVar(value=next(k for k, v in HOVER_MODES.items() if v == settings.hover))
+        self.selection_mode_label = tk.StringVar(
+            value=next(k for k, v in SELECTION_MODES.items() if v == settings.selection_mode)
+        )
         self.ocr_label = tk.StringVar(value=settings.ocr_language or "自动")
         toggles = ttk.Frame(input_box)
         toggles.grid(row=0, column=0, columnspan=2, sticky="w", pady=3)
@@ -163,29 +169,54 @@ class SettingsView:
         ttk.Checkbutton(toggles, text="翻译选中文本", variable=self.values["selection"]).pack(side="left", padx=(18, 0))
         ttk.Label(input_box, text="取词方式").grid(row=1, column=0, sticky="w", padx=(0, 12), pady=3)
         ttk.Combobox(input_box, textvariable=self.hover_label, values=list(HOVER_MODES),
-                     state="readonly", width=18).grid(row=1, column=1, sticky="w", pady=3)
+                     state="readonly", width=20).grid(row=1, column=1, sticky="w", pady=3)
+        ttk.Label(input_box, text="选中文本方式").grid(row=2, column=0, sticky="w", padx=(0, 12), pady=3)
+        ttk.Combobox(input_box, textvariable=self.selection_mode_label, values=list(SELECTION_MODES),
+                     state="readonly", width=20).grid(row=2, column=1, sticky="w", pady=3)
         ttk.Checkbutton(input_box, text="取不到文字时使用本地 OCR", variable=self.values["ocr"]).grid(
-            row=2, column=0, columnspan=2, sticky="w", pady=3)
-        ttk.Label(input_box, text="OCR 语言").grid(row=3, column=0, sticky="w", padx=(0, 12), pady=3)
+            row=3, column=0, columnspan=2, sticky="w", pady=3)
+        ttk.Label(input_box, text="OCR 语言").grid(row=4, column=0, sticky="w", padx=(0, 12), pady=3)
         ttk.Combobox(input_box, textvariable=self.ocr_label, values=["自动", *languages],
-                     state="readonly", width=18).grid(row=3, column=1, sticky="w", pady=3)
+                     state="readonly", width=20).grid(row=4, column=1, sticky="w", pady=3)
+        ttk.Separator(input_box, orient="horizontal").grid(
+            row=5, column=0, columnspan=2, sticky="ew", pady=(8, 6))
+        ttk.Checkbutton(input_box, text="取词和选中英文单词优先使用本地离线词典",
+                        variable=self.values["offline_dict"]).grid(
+            row=6, column=0, columnspan=2, sticky="w", pady=3)
+        ttk.Label(input_box, text="词典文件").grid(row=7, column=0, sticky="w", padx=(0, 12), pady=3)
+        dict_row = ttk.Frame(input_box)
+        dict_row.grid(row=7, column=1, sticky="ew", pady=3)
+        ttk.Entry(dict_row, textvariable=self.values["offline_dict_path"]).pack(
+            side="left", fill="x", expand=True)
+        self.import_dict_button = ttk.Button(dict_row, text="导入…", command=self.choose_dict)
+        self.import_dict_button.pack(side="left", padx=(6, 0))
+        self.download_dict_button = ttk.Button(dict_row, text="下载 ECDICT", command=download_dict)
+        self.download_dict_button.pack(side="left", padx=(6, 0))
+        self.dict_status = tk.StringVar()
+        ttk.Label(input_box, textvariable=self.dict_status, foreground=MUTED,
+                  wraplength=wrap_length).grid(row=8, column=0, columnspan=2, sticky="w", pady=(2, 0))
 
         self.shortcut_inputs = []
         shortcut_hint = tk.StringVar(value=SHORTCUT_HINT)
         for row, (label, name) in enumerate((
-                ("截图翻译", "screenshot_hotkey"), ("剪贴板翻译", "clipboard_hotkey"),
-                ("悬停取词", "hover_modifier"), ("取消 / 收起", "dismiss_hotkey"))):
+                ("截图翻译", "screenshot_hotkey"),
+                ("剪贴板翻译", "clipboard_hotkey"),
+                ("选中文本翻译", "selection_hotkey"),
+                ("悬停取词", "hover_modifier"),
+                ("取消 / 收起", "dismiss_hotkey"))):
             ttk.Label(shortcut_page, text=label).grid(row=row, column=0, sticky="w", padx=(0, 12), pady=3)
-            recorder = ShortcutRecorder(shortcut_page, self.values[name], shortcut_hint,
-                                        hover=name == "hover_modifier",
-                                        global_key=name in {"screenshot_hotkey", "clipboard_hotkey"})
+            recorder = ShortcutRecorder(
+                shortcut_page, self.values[name], shortcut_hint,
+                hover=name in {"hover_modifier", "selection_hotkey"},
+                global_key=name in {"screenshot_hotkey", "clipboard_hotkey"},
+            )
             recorder.grid(row=row, column=1, sticky="ew", pady=3)
             self.shortcut_inputs.append(recorder)
         ttk.Label(shortcut_page, textvariable=shortcut_hint,
                   foreground=MUTED, wraplength=wrap_length).grid(
-            row=4, columnspan=2, sticky="w", pady=(6, 8))
+            row=5, columnspan=2, sticky="w", pady=(6, 8))
         ttk.Button(shortcut_page, text="恢复默认快捷键", command=self.reset_shortcuts).grid(
-            row=5, columnspan=2, sticky="w")
+            row=6, columnspan=2, sticky="w")
 
         commands = ttk.Frame(page)
         commands.grid(sticky="ew")
@@ -196,10 +227,12 @@ class SettingsView:
         self.status = tk.StringVar()
         self.hotkey_hint = tk.StringVar()
         self.screenshot_hint = tk.StringVar()
+        self.selection_hint = tk.StringVar()
         ttk.Label(page, textvariable=self.status, foreground=ACCENT, wraplength=wrap_length).grid(
             sticky="w", pady=(9, 4))
         ttk.Label(page, textvariable=self.hotkey_hint, foreground=MUTED, wraplength=wrap_length).grid(sticky="w")
         ttk.Label(page, textvariable=self.screenshot_hint, foreground=MUTED, wraplength=wrap_length).grid(sticky="w")
+        ttk.Label(page, textvariable=self.selection_hint, foreground=MUTED, wraplength=wrap_length).grid(sticky="w")
         ttk.Label(page, text="关闭窗口后，程序会在托盘继续运行。", foreground=MUTED).grid(
             sticky="w", pady=(3, 0))
         root.update_idletasks()
@@ -215,18 +248,45 @@ class SettingsView:
         for name, value in DEFAULT_SHORTCUTS.items():
             self.values[name].set(value)
 
-    def update_shortcut_hints(self, bindings, conflicts):
+    def choose_dict(self):
+        if self._import_dict is None:
+            return
+        selected = filedialog.askopenfilename(
+            parent=self.root,
+            title="选择 ECDICT 词典文件",
+            filetypes=[("ECDICT 词典", "*.db *.sqlite *.sqlite3 *.csv *.zip"), ("所有文件", "*.*")],
+        )
+        if selected:
+            self._import_dict(selected)
+
+    def set_dict_busy(self, busy):
+        state = ["disabled"] if busy else ["!disabled"]
+        self.import_dict_button.state(state)
+        self.download_dict_button.state(state)
+
+    def update_dict_status(self, ready, count, path):
+        if ready:
+            self.dict_status.set(f"离线词典已就绪（{count:,} 词条，留空路径使用默认位置；未收录时回退 API）。")
+        else:
+            self.dict_status.set(f"未安装离线词典（默认路径：{path}）。可下载 ECDICT 或导入本地文件。")
+
+    def update_shortcut_hints(self, bindings, conflicts, selection_mode="auto", selection_label=""):
         clipboard = bindings["clipboard"].label
         screenshot = bindings["screenshot"].label
         self.hotkey_hint.set(f"剪贴板快捷键 {clipboard} 不可用，可点击「翻译剪贴板」。"
                              if "clipboard" in conflicts else f"复制后按 {clipboard} 可翻译剪贴板。")
         self.screenshot_hint.set(f"截图快捷键 {screenshot} 不可用，可从托盘菜单启动。"
                                  if "screenshot" in conflicts else f"截图翻译：{screenshot}，或从托盘菜单启动。")
+        if selection_mode == "hotkey" and selection_label:
+            self.selection_hint.set(f"选中文字后按 {selection_label} 翻译。")
+        else:
+            self.selection_hint.set("选中文字后自动翻译（可在「触发方式」中改为按键触发）。")
 
     def settings(self):
         values = {name: var.get().strip() if isinstance(var, tk.StringVar) else var.get()
                   for name, var in self.values.items()}
         values["hover"] = HOVER_MODES[self.hover_label.get()]
+        values["selection_mode"] = SELECTION_MODES[self.selection_mode_label.get()]
         language = self.ocr_label.get()
         values["ocr_language"] = "" if language == "自动" else language
         result = Settings(**values)
@@ -277,6 +337,7 @@ class Popup:
                             wrap="word", cursor="arrow", takefocus=0)
         self.body.pack(side="left", fill="both", expand=True)
         self.body.tag_configure("part_of_speech", foreground=ACCENT, font=self.label_font)
+        self.body.tag_configure("phonetic", foreground=MUTED)
         self.scroll = ttk.Scrollbar(self.body_frame, orient="vertical", command=self.body.yview)
         self.body.configure(yscrollcommand=self.scroll.set)
 
@@ -354,6 +415,9 @@ class Popup:
         self.set_body(answer or text, columns)
         indent = 0
         for number, line in enumerate(answer.splitlines(), 1):
+            if number == 1 and "/" in line and line.rstrip().endswith("/"):
+                self.body.tag_add("phonetic", "1.0", "1.end")
+                continue
             prefix = PART_OF_SPEECH.match(line)
             if prefix:
                 self.body.tag_add("part_of_speech", f"{number}.0", f"{number}.{prefix.end()}")

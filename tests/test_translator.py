@@ -39,7 +39,8 @@ def test_completion_url_rejects_invalid_addresses(value):
 def test_settings_round_trip_without_key(tmp_path):
     path = tmp_path / "settings.json"
     original = Settings(api_url="https://api.example.com/v1", model="m", target="English",
-                        selection=False, screenshot_hotkey="F8")
+                        selection=False, selection_mode="hotkey", selection_hotkey="Mouse4",
+                        screenshot_hotkey="F8")
     original.save(path)
     saved = json.loads(path.read_text(encoding="utf-8"))
     assert "api_key" not in saved and "encrypted_api_key" not in saved
@@ -59,8 +60,9 @@ def test_settings_load_ignores_wrong_types_and_migrates_hover(tmp_path):
     assert loaded.selection is True and loaded.model == ""
     assert loaded.hover == "alt" and loaded.hover_enabled is False
 
-    path.write_text(json.dumps({"hover": "tap"}), encoding="utf-8")
-    assert Settings.load(path).hover == "alt"
+    path.write_text(json.dumps({"hover": "tap", "selection_hotkey": "F8"}), encoding="utf-8")
+    migrated = Settings.load(path)
+    assert migrated.hover == "alt" and migrated.selection_hotkey == "Ctrl + Alt"
 
 
 def test_settings_load_rejects_non_object(tmp_path):
@@ -73,6 +75,10 @@ def test_settings_load_rejects_non_object(tmp_path):
 @pytest.mark.parametrize("changes", [
     {"target": "  "},
     {"hover": "sometimes"},
+    {"selection_mode": "manual"},
+    {"selection_hotkey": "F8"},
+    {"selection_hotkey": "Ctrl + Alt + T"},
+    {"selection_hotkey": "Mouse4 + Alt"},
     {"clipboard_hotkey": "Ctrl + Alt + D"},
     {"dismiss_hotkey": "Ctrl + Shift + Y"},
     {"api_url": "https://api.example.com"},
@@ -421,3 +427,115 @@ def test_chat_completion_maps_failures(opener, settings, outcome, error, message
 
 def test_redirects_are_not_followed():
     assert translator.RejectRedirects().redirect_request() is None
+
+
+# --- Offline dictionary integration & fallback -------------------------------------------------
+
+@pytest.fixture
+def sample_dict_db(tmp_path):
+    import sqlite3
+    import dictionary as dict_mod
+
+    path = tmp_path / "stardict.db"
+    conn = sqlite3.connect(path)
+    try:
+        conn.executescript(dict_mod.CREATE_SCHEMA)
+        conn.executemany(
+            "INSERT INTO stardict (word, phonetic, definition, translation, exchange) VALUES (?, ?, ?, ?, ?)",
+            [
+                ("apple", "'æpl", "fruit", "n. 苹果\nn. 苹果公司", ""),
+                ("run", "rʌn", "move", "v. 跑", ""),
+            ],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return path
+
+
+def test_hover_uses_offline_dict_without_api(monkeypatch, sample_dict_db):
+    api = FakeTextAPI("不应调用")
+    monkeypatch.setattr(translator, "chat_completion", api)
+    # Works completely offline without API configuration.
+    offline_only = Settings(offline_dict=True, offline_dict_path=str(sample_dict_db))
+    result = translator.translate("apple", offline_only, annotate_pos=True, prefer_offline_dict=True)
+    assert result == "/'æpl/\nn. 苹果; 苹果公司"
+    assert api.calls == []
+
+    # Also prefers offline dictionary even when API is configured.
+    with_api = Settings(api_url="http://127.0.0.1:11434/v1", model="m",
+                        offline_dict=True, offline_dict_path=str(sample_dict_db))
+    assert translator.translate("run", with_api, annotate_pos=True, prefer_offline_dict=True) == "/rʌn/\nv. 跑"
+    assert api.calls == []
+
+
+def test_hover_falls_back_to_api_on_miss_or_non_chinese_target(monkeypatch, sample_dict_db):
+    api = FakeTextAPI("n. 未知词")
+    monkeypatch.setattr(translator, "chat_completion", api)
+    with_api = Settings(api_url="http://127.0.0.1:11434/v1", model="m",
+                        offline_dict=True, offline_dict_path=str(sample_dict_db))
+    assert translator.translate("unknownword", with_api, annotate_pos=True, prefer_offline_dict=True) == "n. 未知词"
+    assert len(api.calls) == 1
+
+    # Non-Chinese target falls back to API instead of returning Chinese.
+    jp = Settings(api_url="http://127.0.0.1:11434/v1", model="m", target="日本語",
+                  offline_dict=True, offline_dict_path=str(sample_dict_db))
+    assert translator.translate("apple", jp, annotate_pos=True, prefer_offline_dict=True) == "n. 未知词"
+    assert len(api.calls) == 2
+
+
+def test_hover_without_api_reports_miss_and_missing_dict(sample_dict_db, tmp_path):
+    offline_only = Settings(offline_dict=True, offline_dict_path=str(sample_dict_db))
+    with pytest.raises(TranslationError, match="未收录"):
+        translator.translate("unknownword", offline_only, prefer_offline_dict=True)
+
+    non_zh = Settings(target="日本語", offline_dict=True, offline_dict_path=str(sample_dict_db))
+    with pytest.raises(TranslationError, match="仅支持英译中"):
+        translator.translate("apple", non_zh, prefer_offline_dict=True)
+
+    missing = Settings(offline_dict=True, offline_dict_path=str(tmp_path / "none.db"))
+    with pytest.raises(TranslationError, match="下载或导入离线词典"):
+        translator.translate("apple", missing, prefer_offline_dict=True)
+
+
+def test_non_hover_and_disabled_offline_dict_use_api(monkeypatch, sample_dict_db):
+    api = FakeTextAPI("API 译文")
+    monkeypatch.setattr(translator, "chat_completion", api)
+    with_api = Settings(api_url="http://127.0.0.1:11434/v1", model="m",
+                        offline_dict=True, offline_dict_path=str(sample_dict_db))
+    # Selection / clipboard does not set prefer_offline_dict.
+    assert translator.translate("apple", with_api, prefer_offline_dict=False) == "API 译文"
+    # Disabled offline_dict skips dictionary even for hover.
+    disabled = Settings(api_url="http://127.0.0.1:11434/v1", model="m",
+                        offline_dict=False, offline_dict_path=str(sample_dict_db))
+    assert translator.translate("run", disabled, prefer_offline_dict=True) == "API 译文"
+    assert len(api.calls) == 2
+
+
+def test_selection_reuses_offline_dict_for_english_words_and_falls_back(monkeypatch, sample_dict_db):
+    api = FakeTextAPI("API translation")
+    monkeypatch.setattr(translator, "chat_completion", api)
+    # Selection mode translates English to Chinese even when target is non-Chinese.
+    with_api = Settings(api_url="http://127.0.0.1:11434/v1", model="m", target="English",
+                        offline_dict=True, offline_dict_path=str(sample_dict_db))
+    assert translator.translate('"apple."', with_api, annotate_pos=True,
+                                auto_zh_en=True, prefer_offline_dict=True) == "/'æpl/\nn. 苹果; 苹果公司"
+    assert api.calls == []
+
+    # Chinese selections and English sentences fall back to API.
+    assert translator.translate("苹果", with_api, annotate_pos=True,
+                                auto_zh_en=True, prefer_offline_dict=True) == "API translation"
+    assert translator.translate("This is a full sentence.", with_api, annotate_pos=True,
+                                auto_zh_en=True, prefer_offline_dict=True) == "API translation"
+    assert len(api.calls) == 2
+
+    # Without API, unrecorded selection reports a clear message.
+    offline_only = Settings(offline_dict=True, offline_dict_path=str(sample_dict_db))
+    with pytest.raises(TranslationError, match="未收录该内容"):
+        translator.translate("This is a full sentence.", offline_only,
+                             auto_zh_en=True, prefer_offline_dict=True)
+
+
+def test_settings_validate_rejects_invalid_offline_dict_path():
+    with pytest.raises(ValueError, match="离线词典路径"):
+        Settings(offline_dict_path="bad\npath.db").validate()

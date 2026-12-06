@@ -35,16 +35,20 @@ def test_registration_ids_are_distinct_for_defaults():
     ids = {Shortcut.parse(DEFAULT_SHORTCUTS[name]).registration_id
            for name in ("screenshot_hotkey", "clipboard_hotkey", "dismiss_hotkey")}
     assert len(ids) == 3
+    assert HoverShortcut.parse(DEFAULT_SHORTCUTS["selection_hotkey"]) == HoverShortcut(CTRL | ALT)
 
 
-@pytest.mark.parametrize(("text", "expected"), [
-    ("Alt", HoverShortcut(ALT)),
-    ("Ctrl + Shift", HoverShortcut(CTRL | SHIFT)),
-    ("Mouse4", HoverShortcut(0, 0x05)),
-    ("mouse5", HoverShortcut(0, 0x06)),
+@pytest.mark.parametrize(("text", "expected", "label"), [
+    ("Alt", HoverShortcut(ALT), "Alt"),
+    ("Ctrl + Shift", HoverShortcut(CTRL | SHIFT), "Ctrl + Shift"),
+    ("Shift + Ctrl", HoverShortcut(CTRL | SHIFT), "Ctrl + Shift"),
+    ("Mouse4", HoverShortcut(0, 0x05), "Mouse4"),
+    ("mouse5", HoverShortcut(0, 0x06), "Mouse5"),
 ])
-def test_hover_shortcut_parse(text, expected):
-    assert HoverShortcut.parse(text) == expected
+def test_hover_shortcut_parse(text, expected, label):
+    shortcut = HoverShortcut.parse(text)
+    assert shortcut == expected
+    assert shortcut.label == label
 
 
 @pytest.mark.parametrize("text", ["Q", "Mouse4 + Alt", "Alt + Alt"])

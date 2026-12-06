@@ -15,6 +15,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from dictionary import default_dictionary, resolve_dict_path, supports_target
 from shortcuts import DEFAULT_SHORTCUTS, HoverShortcut, Shortcut
 
 SETTINGS_PATH = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Translater" / "settings.json"
@@ -58,11 +59,15 @@ class Settings:
     target: str = "简体中文"
     hover: str = "alt"
     selection: bool = True
+    selection_mode: str = "auto"
     ocr: bool = True
     ocr_language: str = ""
     hover_enabled: bool = True
+    offline_dict: bool = True
+    offline_dict_path: str = ""
     screenshot_hotkey: str = DEFAULT_SHORTCUTS["screenshot_hotkey"]
     clipboard_hotkey: str = DEFAULT_SHORTCUTS["clipboard_hotkey"]
+    selection_hotkey: str = DEFAULT_SHORTCUTS["selection_hotkey"]
     hover_modifier: str = DEFAULT_SHORTCUTS["hover_modifier"]
     dismiss_hotkey: str = DEFAULT_SHORTCUTS["dismiss_hotkey"]
 
@@ -74,6 +79,12 @@ class Settings:
 
     def dismissal(self):
         return self.parse_shortcut(self.dismiss_hotkey, "取消 / 收起")
+
+    def selection_shortcut(self):
+        try:
+            return HoverShortcut.parse(self.selection_hotkey)
+        except ValueError as error:
+            raise ValueError(f"选中文本翻译快捷键：{error}") from None
 
     def hover_shortcut(self):
         try:
@@ -93,16 +104,21 @@ class Settings:
             raise ValueError("请填写目标语言。")
         if self.hover not in {"alt", "always"}:
             raise ValueError("鼠标取词设置无效。")
+        if self.selection_mode not in {"auto", "hotkey"}:
+            raise ValueError("选中文本触发方式无效。")
         shortcuts = self.global_shortcuts()
-        if len({*shortcuts.values(), self.dismissal()}) != 3:
+        if len({*shortcuts.values(), self.dismissal()}) != len(shortcuts) + 1:
             raise ValueError("截图、剪贴板和取消 / 收起快捷键不能重复。")
         self.hover_shortcut()
+        self.selection_shortcut()
         if self.api_url or self.model:
             completion_url(self.api_url)
             if not self.model:
                 raise ValueError("请填写模型名称。")
         if self.api_key and not (self.api_key.isascii() and self.api_key.isprintable()):
             raise ValueError("API 密钥必须为单行 ASCII 文本。")
+        if self.offline_dict_path and any(char in "\r\n\0" for char in self.offline_dict_path):
+            raise ValueError("离线词典路径无效。")
 
     @classmethod
     def load(cls, path=SETTINGS_PATH):
@@ -125,6 +141,11 @@ class Settings:
             settings["hover_enabled"] = False
         elif settings.get("hover") == "tap":
             settings["hover"] = defaults.hover
+        if "selection_hotkey" in settings:
+            try:
+                HoverShortcut.parse(settings["selection_hotkey"])
+            except ValueError:
+                settings["selection_hotkey"] = defaults.selection_hotkey
         if content.get("encrypted_api_key"):
             # Imported on demand so the pure settings logic can be tested off Windows.
             from windows import decrypt_key
@@ -192,11 +213,28 @@ def group_definitions(answer):
     return "\n".join(grouped) if grouped != lines else answer
 
 
-def translate(text, settings, *, annotate_pos=False, auto_zh_en=False, use_cache=True):
-    if not settings.api_url or not settings.model:
-        raise TranslationError("请先在设置中填写 API 地址和模型，保存后再试。")
+def translate(text, settings, *, annotate_pos=False, auto_zh_en=False, use_cache=True,
+              prefer_offline_dict=False, dictionary=None):
     if not 0 < len(text.strip()) <= TEXT_LIMIT:
         raise TranslationError(f"请提供 1–{TEXT_LIMIT} 字的原文。")
+    has_api = bool(settings.api_url and settings.model)
+    if prefer_offline_dict and settings.offline_dict:
+        dict_reader = default_dictionary if dictionary is None else dictionary
+        if resolve_dict_path(settings.offline_dict_path).is_file():
+            if auto_zh_en or supports_target(settings.target):
+                entry = dict_reader.lookup(text, settings.offline_dict_path)
+                if entry:
+                    return group_definitions(entry) if annotate_pos else entry
+                if not has_api:
+                    message = ("离线词典未收录该内容。可配置翻译 API 翻译整句或中文。"
+                               if auto_zh_en else "离线词典未收录该词。可配置翻译 API 作为回退。")
+                    raise TranslationError(message)
+            elif not has_api:
+                raise TranslationError("离线词典仅支持英译中，请将目标语言设为中文或配置翻译 API。")
+        elif not has_api:
+            raise TranslationError("请先下载或导入离线词典，或在设置中配置翻译 API。")
+    if not has_api:
+        raise TranslationError("请先在设置中填写 API 地址和模型，保存后再试。")
 
     english_only = auto_zh_en and HAN_TEXT.fullmatch("".join(filter(str.isalpha, text))) is not None
     if english_only:
