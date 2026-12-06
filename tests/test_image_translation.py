@@ -34,7 +34,9 @@ def test_image_font_falls_back_without_windows_fonts(font):
 
 
 def test_wrap_text_breaks_on_spaces(font):
-    assert it.wrap_text("hello world foo", font, 60, 5) == ["hello", "world", "foo"]
+    width = int(max(font.getlength(word) for word in ("hello", "world", "foo"))) + 2
+    assert width < font.getlength("world foo")
+    assert it.wrap_text("hello world foo", font, width, 5) == ["hello", "world", "foo"]
     assert it.wrap_text("line one\nline two", font, 500, 5) == ["line one", "line two"]
 
 

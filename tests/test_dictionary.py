@@ -1,4 +1,5 @@
 import io
+import os
 import sqlite3
 import urllib.error
 import zipfile
@@ -138,11 +139,18 @@ def test_offline_dictionary_reloads_when_file_changes(tmp_path):
         assert reader.lookup("alpha", str(db)) == "n. 阿尔法"
         assert reader.lookup("beta", str(db)) is None
 
-        replacement = make_ecdict_db(tmp_path / "new.db", [
-            ("alpha", "", "", "n. 阿尔法", ""),
-            ("beta", "bi:tə", "", "n. 贝塔", ""),
-        ])
-        replacement.replace(db)
+        conn = sqlite3.connect(db)
+        try:
+            conn.execute(
+                "INSERT INTO stardict (word, phonetic, definition, translation, exchange) "
+                "VALUES (?, ?, ?, ?, ?)",
+                ("beta", "bi:tə", "", "n. 贝塔", ""),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        stat = db.stat()
+        os.utime(db, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
         assert reader.lookup("beta", str(db)) == "/bi:tə/\nn. 贝塔"
     finally:
         reader.close()
