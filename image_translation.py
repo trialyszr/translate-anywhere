@@ -4,14 +4,18 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 import os
+import re
 
 import cv2
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageEnhance, ImageFont
 
 
 Box = tuple[int, int, int, int]
 INPAINT_RADIUS = 3
+FLAT_BG_NOISE = 6.0
+BULLET_START = re.compile(r"^\s*(?:[-•·▪▫◦*+]|\(?\d+[.)]|\(?[a-zA-Z][.)])\s+")
+CJK_CHAR = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]")
 
 
 @dataclass(frozen=True)
@@ -21,10 +25,21 @@ class TextBlock:
     words: tuple[Box, ...]
 
 
-@lru_cache(maxsize=48)
+@dataclass(frozen=True)
+class _WordAnalysis:
+    bounds: Box
+    region: Box
+    mask: np.ndarray
+    protected: np.ndarray
+    color: tuple[int, int, int]
+    background: tuple[int, int, int]
+    noise: float
+
+
+@lru_cache(maxsize=64)
 def image_font(size):
     fonts = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
-    for name in ("msyh.ttc", "segoeui.ttf"):
+    for name in ("msyh.ttc", "segoeui.ttf", "YuGothM.ttc", "malgun.ttf"):
         try:
             return ImageFont.truetype(str(fonts / name), size)
         except OSError:
@@ -44,6 +59,102 @@ def horizontal_strokes(foreground, length):
         if foreground[row, start:end].sum() >= (end - start) * 0.94:
             protected[row, start:end] = 1
     return protected
+
+
+def _has_divider_between(pixels, upper, lower):
+    """Return True if a horizontal separator rule lies between two vertical blocks."""
+    top, bottom = upper[3], lower[1]
+    if bottom - top < 2:
+        return False
+    left = max(0, min(upper[0], lower[0]))
+    right = min(pixels.shape[1], max(upper[2], lower[2]))
+    width = right - left
+    if width < 24:
+        return False
+    band = pixels[max(0, top - 1):min(pixels.shape[0], bottom + 1), left:right].astype(np.int16)
+    if band.shape[0] < 2:
+        return False
+    background = np.median(band.reshape(-1, 3), axis=0)
+    foreground = (np.max(np.abs(band - background), axis=2) >= 22).astype(np.uint8)
+    strokes = horizontal_strokes(foreground, max(24, int(width * 0.55)))
+    return bool(strokes.any())
+
+
+def _join_block_texts(first, second):
+    left = first.rstrip()
+    right = second.lstrip()
+    if not left or not right:
+        return left or right
+    if left.endswith("-") and len(left) >= 2 and left[-2].isalpha() and right[0].isalpha():
+        return left[:-1] + right
+    if CJK_CHAR.match(left[-1]) and CJK_CHAR.match(right[0]):
+        return left + right
+    return f"{left} {right}"
+
+
+def merge_paragraphs(blocks, pixels=None):
+    """Merge consecutive aligned lines belonging to the same paragraph into one TextBlock."""
+    if len(blocks) <= 1:
+        return list(blocks)
+
+    groups = []
+    for block in blocks:
+        b_left, b_top, b_right, b_bottom = block.bounds
+        b_width = b_right - b_left
+        b_height = b_bottom - b_top
+        merged_index = None
+
+        if not BULLET_START.match(block.text):
+            for index in range(len(groups) - 1, -1, -1):
+                prev_block, last_line = groups[index]
+                p_left, p_top, p_right, p_bottom = last_line
+                p_width = p_right - p_left
+                p_height = p_bottom - p_top
+                if p_height <= 0 or b_height <= 0:
+                    continue
+                gap = b_top - p_bottom
+                max_h = max(p_height, b_height)
+                min_h = min(p_height, b_height)
+                if gap < -int(0.25 * min_h) or gap > max(10, int(0.75 * max_h)):
+                    continue
+                ratio = b_height / p_height
+                if not 0.72 <= ratio <= 1.38:
+                    continue
+                # Must overlap horizontally (same column) and align on left or center.
+                overlap = min(p_right, b_right) - max(p_left, b_left)
+                if overlap <= 0:
+                    continue
+                left_aligned = abs(b_left - p_left) <= max(24, int(2.2 * p_height))
+                center_aligned = (abs((b_left + b_right) - (p_left + p_right)) <= max(24, int(2.0 * p_height))
+                                  and overlap >= 0.45 * min(p_width, b_width))
+                if not (left_aligned or center_aligned):
+                    continue
+                # Avoid merging a short heading/label into a much wider body paragraph below it.
+                if p_width < 0.45 * b_width and len(prev_block.words) <= 4:
+                    continue
+                if pixels is not None and _has_divider_between(pixels, last_line, block.bounds):
+                    continue
+                merged_index = index
+                break
+
+        if merged_index is None:
+            groups.append([block, block.bounds])
+        else:
+            prev_block, _ = groups[merged_index]
+            bounds = (
+                min(prev_block.bounds[0], b_left),
+                min(prev_block.bounds[1], b_top),
+                max(prev_block.bounds[2], b_right),
+                max(prev_block.bounds[3], b_bottom),
+            )
+            merged = TextBlock(
+                _join_block_texts(prev_block.text, block.text),
+                bounds,
+                prev_block.words + block.words,
+            )
+            groups[merged_index] = [merged, block.bounds]
+
+    return [item[0] for item in groups]
 
 
 def protect_block_rules(pixels, bounds, structure):
@@ -69,7 +180,7 @@ def protect_block_rules(pixels, bounds, structure):
     structure[area] |= (strokes & adjacent) | solid
 
 
-def word_mask(pixels, bounds):
+def _analyze_word(pixels, bounds):
     x0, y0, x1, y1 = bounds
     height, width = pixels.shape[:2]
     left, top = max(0, x0 - 2), max(0, y0 - 2)
@@ -103,19 +214,83 @@ def word_mask(pixels, bounds):
     if not edge.size:
         return None
     background = np.median(edge, axis=0)
-    noise = np.percentile(np.max(np.abs(edge - background), axis=1), 75)
+    noise = float(np.percentile(np.max(np.abs(edge - background), axis=1), 75))
     if noise > 55:
         return None
     distance = np.max(np.abs(patch - background), axis=2)
-    foreground = distance >= max(12, noise + 8)
-    ink = (foreground[inside] != 0) & (protected[inside] == 0)
+    threshold = max(12, noise + 8)
+    foreground = distance >= threshold
+    ink_inside = (foreground[inside] != 0) & (protected[inside] == 0)
+    if not ink_inside.any():
+        return None
+    contrasts = distance[inside][ink_inside]
+    ink_pixels = patch[inside][ink_inside][contrasts >= np.percentile(contrasts, 60)]
+    color = tuple(int(round(channel)) for channel in np.median(ink_pixels, axis=0))
+    bg_color = tuple(int(round(channel)) for channel in background)
+
+    # Expand ink by 1px into the border ONLY where actual stroke/ClearType pixels touch the word box.
+    full_ink = np.zeros(patch.shape[:2], dtype=np.uint8)
+    full_ink[inside] = ink_inside.astype(np.uint8)
+    touching = cv2.dilate(full_ink, np.ones((3, 3), np.uint8)) > 0
+    halo_ring = np.zeros(patch.shape[:2], dtype=bool)
+    halo_ring[max(0, y - 1):min(patch.shape[0], y + h + 1),
+              max(0, x - 1):min(patch.shape[1], x + w + 1)] = True
+    halo_ring[inside] = False
+    halo_ink = halo_ring & touching & (foreground != 0) & (protected == 0)
+
+    kernel_size = 5 if h >= 26 else 3
+    dilated_inside = cv2.dilate(ink_inside.astype(np.uint8), np.ones((kernel_size, kernel_size), np.uint8))
+    full_mask = np.zeros(patch.shape[:2], dtype=np.uint8)
+    full_mask[inside] = dilated_inside & (protected[inside] == 0)
+    if halo_ink.any():
+        full_mask |= halo_ink.astype(np.uint8)
+    return _WordAnalysis(
+        bounds=bounds,
+        region=(left, top, right, bottom),
+        mask=full_mask,
+        protected=protected,
+        color=color,
+        background=bg_color,
+        noise=noise,
+    )
+
+
+def _fallback_word(pixels, bounds, color, background, noise):
+    """Synthesize a word mask from sibling words' colors when one word's border is too noisy."""
+    x0, y0, x1, y1 = bounds
+    patch = pixels[y0:y1, x0:x1].astype(np.int16)
+    if not patch.size:
+        return None
+    bg = np.array(background, dtype=np.int16)
+    fg = np.array(color, dtype=np.int16)
+    dist_bg = np.max(np.abs(patch - bg), axis=2)
+    dist_fg = np.max(np.abs(patch - fg), axis=2)
+    ink = (dist_bg >= max(12, noise + 8)) & (dist_fg <= dist_bg)
+    if not ink.any():
+        ink = dist_bg >= max(18, noise + 12)
     if not ink.any():
         return None
-    contrasts = distance[inside][ink]
-    ink_pixels = patch[inside][ink][contrasts >= np.percentile(contrasts, 60)]
-    color = tuple(int(round(channel)) for channel in np.median(ink_pixels, axis=0))
-    mask = cv2.dilate(ink.astype(np.uint8), np.ones((3, 3), np.uint8))
-    return mask & (protected[inside] == 0), protected[inside], color
+    kernel_size = 5 if (y1 - y0) >= 26 else 3
+    mask = cv2.dilate(ink.astype(np.uint8), np.ones((kernel_size, kernel_size), np.uint8))
+    return _WordAnalysis(
+        bounds=bounds,
+        region=bounds,
+        mask=mask,
+        protected=np.zeros_like(mask),
+        color=color,
+        background=background,
+        noise=max(noise, FLAT_BG_NOISE + 1.0),
+    )
+
+
+def word_mask(pixels, bounds):
+    analysis = _analyze_word(pixels, bounds)
+    if analysis is None:
+        return None
+    x0, y0, x1, y1 = bounds
+    left, top, _, _ = analysis.region
+    inside = np.s_[y0 - top:y1 - top, x0 - left:x1 - left]
+    return analysis.mask[inside], analysis.protected[inside], analysis.color
 
 
 def wrap_text(text, font, width, max_lines):
@@ -146,58 +321,239 @@ def wrap_text(text, font, width, max_lines):
     return lines
 
 
-def render_block(text, size, color):
+def _render_at_size(text, size, color, points):
     width, height = size
+    font = image_font(points)
+    spacing = max(1, points // 8)
+    lines = wrap_text(text, font, width, max(1, height // max(1, points - spacing)))
+    if not lines:
+        return None
     layer = Image.new("RGBA", size)
     draw = ImageDraw.Draw(layer)
+    layout = "\n".join(lines)
+    x0, y0, x1, y1 = draw.multiline_textbbox((0, 0), layout, font=font, spacing=spacing)
+    if x1 - x0 <= width and y1 - y0 <= height:
+        draw.multiline_text((-x0, (height - (y1 - y0)) // 2 - y0), layout,
+                            fill=(*color, 255), font=font, spacing=spacing)
+        return layer
+    return None
+
+
+def render_block(text, size, color):
+    width, height = size
+    if width <= 0 or height <= 0:
+        return None
     smallest = min(7, max(1, height // 2))
     largest = min(height + 2, 120)
-    for points in range(largest, smallest - 1, -1):
-        font = image_font(points)
-        spacing = max(1, points // 8)
-        lines = wrap_text(text, font, width, max(1, height // max(1, points - spacing)))
-        if not lines:
+    if smallest > largest:
+        return None
+    best = None
+    low, high = smallest, largest
+    while low <= high:
+        mid = (low + high) // 2
+        layer = _render_at_size(text, size, color, mid)
+        if layer is not None:
+            best = layer
+            low = mid + 1
+        else:
+            high = mid - 1
+    return best
+
+
+def _expanded_bounds(pixels, block_index, blocks, background):
+    """Expand a tight box slightly to the right over clean matching background without colliding."""
+    left, top, right, bottom = blocks[block_index].bounds
+    img_h, img_w = pixels.shape[:2]
+    max_right = min(img_w, right + max(right - left, 140))
+    for idx, other in enumerate(blocks):
+        if idx == block_index:
             continue
-        layout = "\n".join(lines)
-        x0, y0, x1, y1 = draw.multiline_textbbox((0, 0), layout, font=font, spacing=spacing)
-        if x1 - x0 <= width and y1 - y0 <= height:
-            draw.multiline_text((-x0, (height - (y1 - y0)) // 2 - y0), layout,
-                                fill=(*color, 255), font=font, spacing=spacing)
-            return layer
-    return None
+        o_left, o_top, o_right, o_bottom = other.bounds
+        if o_top < bottom and top < o_bottom and o_left >= right:
+            max_right = min(max_right, max(right, o_left - 4))
+    if max_right <= right + 4:
+        return None
+    bg = np.array(background, dtype=np.int16)
+    strip = pixels[top:bottom, right:max_right].astype(np.int16)
+    if not strip.size:
+        return None
+    col_diff = np.percentile(np.max(np.abs(strip - bg), axis=2), 85, axis=0)
+    bad = np.flatnonzero(col_diff > 18)
+    usable = int(bad[0]) if bad.size else strip.shape[1]
+    if usable < 6:
+        return None
+    return (left, top, right + usable, bottom)
+
+
+def _render_pill_fallback(pixels, bounds, text):
+    """Render a compact translucent pill when text overflows or background is too noisy to erase."""
+    img_h, img_w = pixels.shape[:2]
+    left, top, right, bottom = bounds
+    region = pixels[max(0, top):min(img_h, bottom), max(0, left):min(img_w, right)]
+    luminance = float(region.mean()) if region.size else 255.0
+    if luminance >= 128:
+        fill = (24, 38, 56, 232)
+        outline = (184, 200, 220, 220)
+        ink = (255, 255, 255)
+    else:
+        fill = (248, 250, 252, 236)
+        outline = (100, 116, 139, 220)
+        ink = (24, 38, 56)
+
+    pad_x, pad_y = 6, 3
+    box_w = max(right - left, min(img_w - left, max(120, (right - left) * 2)))
+    box_h = max(bottom - top, min(img_h - top, max(24, (bottom - top) + 12)))
+    inner_w = max(1, box_w - 2 * pad_x)
+    inner_h = max(1, box_h - 2 * pad_y)
+    text_layer = render_block(text, (inner_w, inner_h), ink)
+    if text_layer is None:
+        box_w = max(1, img_w - left)
+        box_h = max(1, min(img_h - top, max(box_h * 2, 48)))
+        inner_w = max(1, box_w - 2 * pad_x)
+        inner_h = max(1, box_h - 2 * pad_y)
+        text_layer = render_block(text, (inner_w, inner_h), ink)
+    if text_layer is None:
+        return None
+
+    alpha_box = text_layer.getbbox()
+    if alpha_box is None:
+        return None
+    content_w = min(inner_w, alpha_box[2] - alpha_box[0])
+    content_h = min(inner_h, alpha_box[3] - alpha_box[1])
+    pill_w = min(img_w - left, max(right - left, content_w + 2 * pad_x))
+    pill_h = min(img_h - top, max(bottom - top, content_h + 2 * pad_y))
+    pill = Image.new("RGBA", (pill_w, pill_h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(pill)
+    radius = min(6, pill_h // 3, pill_w // 3)
+    draw.rounded_rectangle((0, 0, pill_w - 1, pill_h - 1), radius=radius, fill=fill, outline=outline, width=1)
+    cropped = text_layer.crop(alpha_box)
+    offset_x = (pill_w - cropped.width) // 2
+    offset_y = (pill_h - cropped.height) // 2
+    pill.alpha_composite(cropped, (offset_x, offset_y))
+    return pill, (left, top, left + pill_w, top + pill_h)
+
+
+def render_loading_overlay(image, message="正在识别并翻译…"):
+    """Dim the captured region and draw a centered status badge while OCR/translation runs."""
+    base = ImageEnhance.Brightness(image.convert("RGB")).enhance(0.68).convert("RGBA")
+    width, height = base.size
+    overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    font_size = max(11, min(16, min(width // 12, height // 3)))
+    font = image_font(font_size)
+    x0, y0, x1, y1 = draw.textbbox((0, 0), message, font=font)
+    text_w, text_h = x1 - x0, y1 - y0
+    pad_x, pad_y = 14, 7
+    pill_w = min(width - 8, text_w + 2 * pad_x)
+    pill_h = min(height - 8, text_h + 2 * pad_y)
+    if pill_w >= 24 and pill_h >= 16:
+        px = (width - pill_w) // 2
+        py = (height - pill_h) // 2
+        draw.rounded_rectangle(
+            (px, py, px + pill_w, py + pill_h),
+            radius=min(8, pill_h // 2),
+            fill=(24, 38, 56, 224),
+            outline=(184, 200, 220, 190),
+            width=1,
+        )
+        if text_w <= pill_w - 8 and text_h <= pill_h - 4:
+            tx = px + (pill_w - text_w) // 2 - x0
+            ty = py + (pill_h - text_h) // 2 - y0
+            draw.text((tx, ty), message, fill=(255, 255, 255, 255), font=font)
+    return Image.alpha_composite(base, overlay).convert("RGB")
 
 
 def compose_translation(image, blocks, translations):
     pixels = np.asarray(image.convert("RGB"))
-    mask = np.zeros(pixels.shape[:2], np.uint8)
-    structure = np.zeros_like(mask)
+    repaired = pixels.copy()
+    inpaint_mask = np.zeros(pixels.shape[:2], np.uint8)
+    structure = np.zeros_like(inpaint_mask)
+    solid_fills = []
     layers = []
-    for block, translation in zip(blocks, translations, strict=True):
+    pill_layers = []
+    inpaint_heights = []
+
+    for index, (block, translation) in enumerate(zip(blocks, translations, strict=True)):
         if translation == block.text:
             continue
-        words = [word_mask(pixels, bounds) for bounds in block.words]
-        if any(word is None for word in words):
+        analyzed = [_analyze_word(pixels, bounds) for bounds in block.words]
+        valid = [item for item in analyzed if item is not None]
+        if valid:
+            block_color = tuple(int(round(c)) for c in np.median([item.color for item in valid], axis=0))
+            block_bg = tuple(int(round(c)) for c in np.median([item.background for item in valid], axis=0))
+            block_noise = float(np.median([item.noise for item in valid]))
+            words = []
+            for bounds, item in zip(block.words, analyzed):
+                if item is not None:
+                    words.append(item)
+                else:
+                    fallback = _fallback_word(pixels, bounds, block_color, block_bg, block_noise)
+                    if fallback is not None:
+                        words.append(fallback)
+        else:
+            words = []
+
+        if not words:
+            pill = _render_pill_fallback(pixels, block.bounds, translation)
+            if pill is not None:
+                pill_layers.append(pill)
             continue
-        color = tuple(int(channel) for channel in np.median([word[2] for word in words], axis=0))
+
         left, top, right, bottom = block.bounds
-        layer = render_block(translation, (right - left, bottom - top), color)
+        draw_bounds = block.bounds
+        layer = render_block(translation, (right - left, bottom - top), block_color)
         if layer is None:
+            expanded = _expanded_bounds(pixels, index, blocks, block_bg)
+            if expanded is not None:
+                e_left, e_top, e_right, e_bottom = expanded
+                layer = render_block(translation, (e_right - e_left, e_bottom - e_top), block_color)
+                if layer is not None:
+                    draw_bounds = expanded
+        if layer is None:
+            pill = _render_pill_fallback(pixels, block.bounds, translation)
+            if pill is not None:
+                pill_layers.append(pill)
             continue
-        layers.append((layer, block.bounds))
+
+        layers.append((layer, draw_bounds))
         protect_block_rules(pixels, block.bounds, structure)
-        for (x0, y0, x1, y1), (ink, protected, _) in zip(block.words, words):
-            mask[y0:y1, x0:x1] |= ink
-            structure[y0:y1, x0:x1] |= protected
-    if not layers:
+        for item in words:
+            rx0, ry0, rx1, ry1 = item.region
+            structure[ry0:ry1, rx0:rx1] |= item.protected
+            if item.noise <= FLAT_BG_NOISE:
+                solid_fills.append((item.region, item.mask, item.background))
+            else:
+                inpaint_mask[ry0:ry1, rx0:rx1] |= item.mask
+                inpaint_heights.append(item.bounds[3] - item.bounds[1])
+
+    if not layers and not pill_layers:
         return image.copy()
 
-    mask[structure != 0] = 0
-    # Hide the rules from inpainting so their color does not bleed into erased text.
-    repaired = cv2.inpaint(pixels, mask | structure, INPAINT_RADIUS, cv2.INPAINT_TELEA)
-    repaired[structure != 0] = pixels[structure != 0]
+    # 1. Flat-background words: direct pixel fill (zero blur, zero halo bleeding).
+    for (rx0, ry0, rx1, ry1), word_m, bg in solid_fills:
+        fill_pixels = (word_m != 0) & (structure[ry0:ry1, rx0:rx1] == 0)
+        repaired[ry0:ry1, rx0:rx1][fill_pixels] = bg
+
+    # 2. Textured/gradient-background words: localized inpainting with adaptive radius.
+    inpaint_mask[structure != 0] = 0
+    if inpaint_mask.any():
+        ys, xs = np.nonzero(inpaint_mask)
+        radius = (max(INPAINT_RADIUS, min(7, int(np.median(inpaint_heights)) // 6))
+                  if inpaint_heights else INPAINT_RADIUS)
+        pad = max(12, radius * 4)
+        y0, y1 = max(0, int(ys.min()) - pad), min(pixels.shape[0], int(ys.max()) + pad + 1)
+        x0, x1 = max(0, int(xs.min()) - pad), min(pixels.shape[1], int(xs.max()) + pad + 1)
+        sub_img = repaired[y0:y1, x0:x1]
+        sub_mask = (inpaint_mask[y0:y1, x0:x1] | structure[y0:y1, x0:x1])
+        sub_repaired = cv2.inpaint(sub_img, sub_mask, radius, cv2.INPAINT_TELEA)
+        repaired[y0:y1, x0:x1] = sub_repaired
+        repaired[structure != 0] = pixels[structure != 0]
+
     result = Image.fromarray(repaired)
     for layer, (left, top, right, bottom) in layers:
         alpha = np.asarray(layer.getchannel("A")).copy()
         alpha[structure[top:bottom, left:right] != 0] = 0
         result.paste(layer, (left, top), Image.fromarray(alpha))
+    for pill, (left, top, _, _) in pill_layers:
+        result.paste(pill, (left, top), pill)
     return result

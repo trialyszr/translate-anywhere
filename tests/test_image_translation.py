@@ -100,3 +100,117 @@ def test_compose_translation_requires_one_translation_per_block():
     image, bounds = draw_word("Hello")
     with pytest.raises(ValueError):
         it.compose_translation(image, [it.TextBlock("Hello", bounds, (bounds,))], [])
+
+
+def test_compose_translation_flat_bg_erases_cleanly_without_smearing():
+    # Blue text on solid off-white background; erasing must restore the exact flat background.
+    bg = (240, 244, 248)
+    image = Image.new("RGB", (300, 80), bg)
+    draw = ImageDraw.Draw(image)
+    font = ImageFont.load_default(size=22)
+    draw.text((20, 20), "HelloWorld", fill=(20, 60, 140), font=font)
+    bounds = draw.textbbox((20, 20), "HelloWorld", font=font)
+    result = it.compose_translation(image, [it.TextBlock("HelloWorld", bounds, (bounds,))], ["Hi"])
+    # Right half of original word (where "World" was) should be cleanly restored to exact bg.
+    arr = np.asarray(result)
+    mid_x = (bounds[0] + bounds[2]) // 2 + 12
+    erased_region = arr[bounds[1]:bounds[3], mid_x:bounds[2]]
+    assert (erased_region == np.array(bg, dtype=np.uint8)).all()
+
+
+def test_compose_translation_gradient_bg_uses_localized_inpaint():
+    grad = np.zeros((80, 300, 3), dtype=np.uint8)
+    grad[:, :, 0] = np.linspace(180, 250, 300, dtype=np.uint8)[None, :]
+    grad[:, :, 1] = np.linspace(190, 240, 300, dtype=np.uint8)[None, :]
+    grad[:, :, 2] = 230
+    image = Image.fromarray(grad)
+    draw = ImageDraw.Draw(image)
+    font = ImageFont.load_default(size=20)
+    draw.text((20, 20), "Gradient", fill=(10, 10, 10), font=font)
+    bounds = draw.textbbox((20, 20), "Gradient", font=font)
+    result = it.compose_translation(image, [it.TextBlock("Gradient", bounds, (bounds,))], ["Hi"])
+    assert len(changed_pixels(image, result))
+    # Far corner of the gradient stays untouched.
+    assert (np.asarray(image)[60:, 200:] == np.asarray(result)[60:, 200:]).all()
+
+
+def test_compose_translation_recovers_line_when_one_word_has_noisy_border():
+    image = Image.new("RGB", (320, 80), "white")
+    draw = ImageDraw.Draw(image)
+    font = ImageFont.load_default(size=20)
+    draw.text((20, 20), "Clean", fill="black", font=font)
+    b1 = draw.textbbox((20, 20), "Clean", font=font)
+    # Put high-contrast noise right around the border of the second word.
+    rng = np.random.default_rng(7)
+    arr = np.asarray(image).copy()
+    arr[15:46, 115:195] = rng.integers(0, 256, (31, 80, 3), dtype=np.uint8)
+    image = Image.fromarray(arr)
+    draw = ImageDraw.Draw(image)
+    draw.text((120, 20), "Noisy", fill="black", font=font)
+    b2 = draw.textbbox((120, 20), "Noisy", font=font)
+    block = it.TextBlock("Clean Noisy", (b1[0], min(b1[1], b2[1]), b2[2], max(b1[3], b2[3])), (b1, b2))
+    result = it.compose_translation(image, [block], ["OK"])
+    assert len(changed_pixels(image, result))
+
+
+def test_compose_translation_expands_into_clean_space_for_longer_text():
+    image = Image.new("RGB", (300, 80), "white")
+    draw = ImageDraw.Draw(image)
+    font = ImageFont.load_default(size=18)
+    draw.text((20, 25), "OK", fill="black", font=font)
+    bounds = draw.textbbox((20, 25), "OK", font=font)
+    # "Configuration Settings" is far wider than "OK", so it must expand cleanly to the right.
+    result = it.compose_translation(image, [it.TextBlock("OK", bounds, (bounds,))], ["Configuration"])
+    changed = changed_pixels(image, result)
+    assert len(changed)
+    assert changed[:, 1].max() > bounds[2]
+
+
+def test_compose_translation_uses_pill_fallback_on_noisy_background():
+    rng = np.random.default_rng(42)
+    noisy = Image.fromarray(rng.integers(0, 256, (100, 300, 3), dtype=np.uint8))
+    bounds = (20, 20, 90, 42)
+    result = it.compose_translation(noisy, [it.TextBlock("Title", bounds, (bounds,))], ["标题翻译"])
+    assert len(changed_pixels(noisy, result))
+
+
+def test_merge_paragraphs_joins_aligned_lines_and_respects_boundaries():
+    b1 = it.TextBlock("This is the first", (20, 10, 220, 28), ((20, 10, 220, 28),))
+    b2 = it.TextBlock("line of a para-", (20, 34, 210, 52), ((20, 34, 210, 52),))
+    b3 = it.TextBlock("graph here.", (20, 58, 120, 76), ((20, 58, 120, 76),))
+    merged = it.merge_paragraphs([b1, b2, b3])
+    assert len(merged) == 1
+    assert merged[0].text == "This is the first line of a paragraph here."
+    assert merged[0].bounds == (20, 10, 220, 76)
+    assert len(merged[0].words) == 3
+
+    # CJK lines join without extra spaces.
+    c1 = it.TextBlock("这是第一行中文", (20, 10, 180, 28), ((20, 10, 180, 28),))
+    c2 = it.TextBlock("第二行紧接其后", (20, 34, 180, 52), ((20, 34, 180, 52),))
+    assert it.merge_paragraphs([c1, c2])[0].text == "这是第一行中文第二行紧接其后"
+
+    # Bullet items and separate columns are not merged.
+    bullet1 = it.TextBlock("- First item", (20, 10, 150, 28), ((20, 10, 150, 28),))
+    bullet2 = it.TextBlock("- Second item", (20, 32, 160, 50), ((20, 32, 160, 50),))
+    assert len(it.merge_paragraphs([bullet1, bullet2])) == 2
+
+    col_left = it.TextBlock("Left column text", (20, 10, 140, 28), ((20, 10, 140, 28),))
+    col_right = it.TextBlock("Right column text", (260, 10, 390, 28), ((260, 10, 390, 28),))
+    assert len(it.merge_paragraphs([col_left, col_right])) == 2
+
+    # Horizontal divider line prevents merging across sections.
+    img = np.full((90, 260, 3), 255, dtype=np.uint8)
+    img[32:34, 10:250] = 0
+    s1 = it.TextBlock("Section one text", (20, 10, 220, 28), ((20, 10, 220, 28),))
+    s2 = it.TextBlock("Section two text", (20, 38, 220, 56), ((20, 38, 220, 56),))
+    assert len(it.merge_paragraphs([s1, s2], pixels=img)) == 2
+
+
+def test_render_loading_overlay_preserves_size_and_dims_image():
+    base = Image.new("RGB", (320, 120), "white")
+    overlay = it.render_loading_overlay(base, "正在识别并翻译…")
+    assert overlay.size == base.size and overlay.mode == "RGB"
+    assert np.asarray(overlay).mean() < np.asarray(base).mean()
+    # Very small screenshots should not crash.
+    tiny = Image.new("RGB", (16, 12), "white")
+    assert it.render_loading_overlay(tiny).size == tiny.size

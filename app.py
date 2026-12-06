@@ -2,6 +2,7 @@
 
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
+import os
 import queue
 import sys
 import threading
@@ -12,7 +13,7 @@ import windows
 from capture import CaptureError, SelectionReader, Target, capture, ocr_languages, screenshot_blocks
 from dictionary import (DictionaryError, default_dictionary, dictionary_summary,
                         download_ecdict, import_dictionary)
-from image_translation import compose_translation
+from image_translation import compose_translation, render_loading_overlay
 from screenshot import ScreenPicker
 from shortcuts import KEYS
 from translator import TEXT_LIMIT, Settings, TranslationError, translate, translate_blocks
@@ -408,6 +409,8 @@ class App:
         request = Request("screenshot", Target(selection.bounds[:2], 0), self.settings, selection.bounds)
         self.active = request
         self.waiting_for_translation = True
+        loading = render_loading_overlay(selection.image, f"正在识别并翻译…  {self.dismiss_shortcut.label} 取消")
+        self.popup.present_screenshot(selection.bounds, loading, "")
 
         def work():
             if request is not self.active:
@@ -422,11 +425,11 @@ class App:
                     return
                 image = compose_translation(selection.image, blocks, translations)
             except (CaptureError, TranslationError) as error:
-                self.events.put(("screenshot_result", request, None, "", str(error)))
+                self.events.put(("screenshot_result", request, None, None, "", str(error)))
             except Exception:
-                self.events.put(("screenshot_result", request, None, "", "无法生成截图译图，请重新截图。"))
+                self.events.put(("screenshot_result", request, None, None, "", "无法生成截图译图，请重新截图。"))
             else:
-                self.events.put(("screenshot_result", request, image, "\n".join(translations), ""))
+                self.events.put(("screenshot_result", request, image, selection.image, "\n".join(translations), ""))
 
         self.translation_worker.submit(work)
 
@@ -562,11 +565,11 @@ class App:
                     self.view.update_dict_status(dict_ready, dict_count, dict_path)
                     self.view.status.set(f"离线词典已就绪，共 {count:,} 词条。")
             elif event == "screenshot_result":
-                request, image, answer, error = values
+                request, image, original, answer, error = values
                 if request is self.active:
                     self.waiting_for_translation = False
                     if image is not None:
-                        self.popup.present_screenshot(request.screen_bounds, image, answer)
+                        self.popup.present_screenshot(request.screen_bounds, image, answer, original_image=original)
                     else:
                         self.popup.present(request.target.point, TITLES["screenshot"], text=error)
 
@@ -727,7 +730,7 @@ class App:
         self.dismiss_down = dismiss_down
         button_changed = left_down != self.left_down
         self.left_down = left_down
-        if self.screenshot_timer or self.screen_picker:
+        if self.screenshot_timer or self.screen_picker or self.popup.menu_open:
             self.reset_selection_hotkey(modifiers)
             return
         if self.poll_selection_hotkey(modifiers):
@@ -738,9 +741,13 @@ class App:
         if screenshot and not self.popup.bounds:
             return
         if self.popup.bounds:
+            hovered_hwnd = windows.window_at(point)
+            over_popup = (hovered_hwnd == self.popup.hwnd
+                          or (hovered_hwnd and hovered_hwnd != self.hwnd
+                              and windows.window_process(hovered_hwnd) == os.getpid()))
             if not screenshot and not selection and not self.popup.near(point):
                 self.dismiss()
-            elif self.drag is None and windows.window_at(point) == self.popup.hwnd:
+            elif self.drag is None and over_popup:
                 self.reset_hover()
                 return
 

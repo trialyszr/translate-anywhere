@@ -16,7 +16,7 @@ from winrt.windows.graphics.imaging import BitmapPixelFormat, SoftwareBitmap
 from winrt.windows.media.ocr import OcrEngine
 
 from clipboard import ClipboardError, copy_selection
-from image_translation import TextBlock
+from image_translation import TextBlock, merge_paragraphs
 from translator import TEXT_LIMIT
 from windows import (classic_edit_selection, control_at, foreground_window, is_window, monitor_rect,
                      password_edit_at, root_window, window_at, window_process)
@@ -274,13 +274,18 @@ class SelectionReader:
         return None
 
 
-async def recognize(image, language):
+def create_ocr_engine(language):
     engine = OcrEngine.try_create_from_language(Language(language)) if language else (
         OcrEngine.try_create_from_user_profile_languages()
     )
     if not engine:
         raise CaptureError("请安装 Windows OCR 语言包，或在设置中选择已安装的语言。")
+    return engine
 
+
+async def recognize(image, language, engine=None):
+    if engine is None:
+        engine = create_ocr_engine(language)
     with SoftwareBitmap.create_copy_from_buffer(image.tobytes(), BitmapPixelFormat.GRAY8, *image.size) as bitmap:
         return await engine.recognize_async(bitmap)
 
@@ -306,20 +311,20 @@ def screen_word(point, language):
     return asyncio.run(recognize_at(image, ((x - crop[0]) * 2, (y - crop[1]) * 2), language))
 
 
-async def screenshot_ocr(image, language, top=0):
+async def screenshot_ocr(image, language, top=0, left=0, engine=None):
     maximum = OcrEngine.max_image_dimension
     scale = min(2.0, maximum / max(image.size))
     size = tuple(max(1, round(side * scale)) for side in image.size)
     grayscale = image.resize(size, Image.Resampling.LANCZOS) if size != image.size else image
-    result = await recognize(grayscale, language)
+    result = await recognize(grayscale, language, engine=engine)
     scale_x, scale_y = image.width / size[0], image.height / size[1]
     blocks = []
     for line in result.lines:
         groups = []
         for word in line.words:
             rect = word.bounding_rect
-            box = (max(0, floor(rect.x * scale_x)), top + max(0, floor(rect.y * scale_y)),
-                   min(image.width, ceil((rect.x + rect.width) * scale_x)),
+            box = (left + max(0, floor(rect.x * scale_x)), top + max(0, floor(rect.y * scale_y)),
+                   left + min(image.width, ceil((rect.x + rect.width) * scale_x)),
                    top + min(image.height, ceil((rect.y + rect.height) * scale_y)))
             if not word.text.strip() or box[0] >= box[2] or box[1] >= box[3]:
                 continue
@@ -346,17 +351,30 @@ def unrecovered_bands(image, blocks):
     # Horizontal contrast picks up letter strokes without treating a horizontal rule as a line of text.
     pixels = np.asarray(image, dtype=np.int16)
     edges = np.abs(np.diff(pixels, axis=1)) >= 30
-    rows = np.flatnonzero(edges.sum(axis=1) >= 4)
-    if not rows.size:
-        return
     for block in blocks:
         left, top, right, bottom = block.bounds
         edges[max(0, top - 2):bottom + 2, max(0, left - 2):right + 2] = False
+    rows = np.flatnonzero(edges.sum(axis=1) >= 4)
+    if not rows.size:
+        return
     for band in np.split(rows, np.flatnonzero(np.diff(rows) > 4) + 1):
         top, bottom = int(band[0]), int(band[-1]) + 1
         height = bottom - top
-        if 6 <= height <= max(96, image.height // 4) and edges[top:bottom].sum() >= max(16, 2 * height):
-            yield top, bottom
+        if not (6 <= height <= max(96, image.height // 4)):
+            continue
+        band_edges = edges[top:bottom]
+        edge_count = int(band_edges.sum())
+        if edge_count < max(16, 2 * height):
+            continue
+        cols = np.flatnonzero(band_edges.any(axis=0))
+        if not cols.size:
+            continue
+        col_left, col_right = int(cols[0]), int(cols[-1]) + 2
+        span_width = max(1, col_right - col_left)
+        # Skip extremely dense photo/icon noise blocks.
+        if edge_count / (height * span_width) > 0.55 and span_width <= 48:
+            continue
+        yield col_left, top, min(image.width, col_right), bottom
 
 
 def overlaps(first, second):
@@ -365,25 +383,31 @@ def overlaps(first, second):
 
 
 async def recognize_screenshot(image, language):
-    blocks = await screenshot_ocr(image, language)
+    engine = create_ocr_engine(language)
+    blocks = await screenshot_ocr(image, language, engine=engine)
     # Limit the extra OCR on dense screenshots or busy backgrounds.
-    for top, bottom in list(unrecovered_bands(image, blocks))[:24]:
-        padding = max(4, (bottom - top) // 4)
-        start, end = max(0, top - padding), min(image.height, bottom + padding)
-        candidates = await screenshot_ocr(image.crop((0, start, image.width, end)), language, start)
+    for col_left, top, col_right, bottom in list(unrecovered_bands(image, blocks))[:24]:
+        pad_y = max(4, (bottom - top) // 4)
+        pad_x = max(8, (bottom - top) // 2)
+        x_start, x_end = max(0, col_left - pad_x), min(image.width, col_right + pad_x)
+        y_start, y_end = max(0, top - pad_y), min(image.height, bottom + pad_y)
+        crop = image.crop((x_start, y_start, x_end, y_end))
+        candidates = await screenshot_ocr(crop, language, top=y_start, left=x_start, engine=engine)
         for candidate in candidates:
-            center = (candidate.bounds[1] + candidate.bounds[3]) // 2
-            if (top <= center < bottom and any(char.isalnum() for char in candidate.text)
+            center_y = (candidate.bounds[1] + candidate.bounds[3]) // 2
+            if (top <= center_y < bottom and any(char.isalnum() for char in candidate.text)
                     and not any(overlaps(candidate.bounds, block.bounds) for block in blocks)):
-                index = next((i for i, block in enumerate(blocks) if block.bounds[1] > center), len(blocks))
+                index = next((i for i, block in enumerate(blocks) if block.bounds[1] > center_y), len(blocks))
                 blocks.insert(index, candidate)
     return blocks
 
 
 def screenshot_blocks(image, language):
+    rgb = np.asarray(image.convert("RGB"))
     blocks = asyncio.run(recognize_screenshot(image.convert("L"), language))
     if not blocks:
         raise CaptureError("截图里没有识别到文字。请重新框选，或检查 OCR 语言。")
+    blocks = merge_paragraphs(blocks, pixels=rgb)
     if sum(len(block.text) for block in blocks) > TEXT_LIMIT:
         raise CaptureError(f"截图文字超过 {TEXT_LIMIT} 字，请缩小选区。")
     return blocks

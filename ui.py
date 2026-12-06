@@ -8,6 +8,7 @@ from tkinter import filedialog, font, ttk
 from PIL import ImageTk
 
 import windows
+from clipboard import ClipboardError, copy_image
 from shortcuts import DEFAULT_SHORTCUTS, HOVER_MOUSE_BUTTONS, KEY_MODIFIERS, MODIFIERS, Shortcut, modifier_label
 from translator import PART_OF_SPEECH, Settings
 
@@ -316,7 +317,14 @@ class Popup:
         self.anchor = None
         self.screenshot = False
         self.screenshot_photo = None
+        self.original_photo = None
+        self.screenshot_image = None
+        self.menu_open = False
+        self.screenshot_menu = tk.Menu(self.window, tearoff=False)
         self.screenshot_label = tk.Label(self.window, borderwidth=0, highlightthickness=0, padx=0, pady=0)
+        self.screenshot_label.bind("<ButtonPress-1>", self.show_original_screenshot)
+        self.screenshot_label.bind("<ButtonRelease-1>", self.show_translated_screenshot)
+        self.screenshot_label.bind("<Leave>", self.show_translated_screenshot)
         self.dpi = 96
         self.panel = tk.Frame(self.window, bg="white")
         self.panel.pack(fill="both", expand=True)
@@ -346,7 +354,8 @@ class Popup:
                                      activebackground=BORDER, activeforeground=ACCENT,
                                      bd=0, cursor="hand2", command=self.copy)
         self.copy_button.pack(side="right")
-        self.window.bind("<Button-3>", self.copy_screenshot)
+        self.window.bind("<Button-3>", self.open_screenshot_menu)
+        self.screenshot_label.bind("<Button-3>", self.open_screenshot_menu)
 
     def scaled(self, pixels):
         return max(1, round(pixels * self.dpi / 96))
@@ -455,15 +464,18 @@ class Popup:
         self.anchor = anchor
         self.body.yview_moveto(0)
 
-    def present_screenshot(self, bounds, image, answer):
+    def present_screenshot(self, bounds, image, answer, original_image=None):
         self.answer = answer
         self.screenshot = True
+        self.screenshot_image = image if original_image is not None else None
         left, top, right, bottom = bounds
         width, height = right - left, bottom - top
         self.prepare(left, top, width, height, f"{width}x{height}")
         windows.clear_window_region(self.hwnd)
         self.panel.pack_forget()
         self.screenshot_photo = ImageTk.PhotoImage(image, master=self.window)
+        self.original_photo = (ImageTk.PhotoImage(original_image, master=self.window)
+                               if original_image is not None else None)
         self.screenshot_label.configure(image=self.screenshot_photo)
         self.screenshot_label.pack(fill="both", expand=True)
         self.window.update_idletasks()
@@ -483,9 +495,12 @@ class Popup:
 
     def hide(self):
         self.window.withdraw()
-        if self.screenshot_photo is not None:
+        if self.screenshot_photo is not None or self.original_photo is not None:
             self.screenshot_label.configure(image="")
             self.screenshot_photo = None
+            self.original_photo = None
+        self.screenshot_image = None
+        self.menu_open = False
         self.bounds = None
         self.anchor = None
         self.answer = ""
@@ -496,7 +511,62 @@ class Popup:
             self.window.clipboard_append(self.answer)
             self.copy_button.configure(text="已复制")
 
-    def copy_screenshot(self, _event):
-        if self.screenshot and self.answer:
-            self.copy()
-            return "break"
+    def show_original_screenshot(self, _event):
+        if self.screenshot and self.original_photo is not None and not self.menu_open:
+            self.screenshot_label.configure(image=self.original_photo)
+
+    def show_translated_screenshot(self, _event):
+        if self.screenshot and self.screenshot_photo is not None:
+            self.screenshot_label.configure(image=self.screenshot_photo)
+
+    def copy_screenshot_image(self):
+        if self.screenshot_image is None:
+            return
+        try:
+            copy_image(self.screenshot_image, self.hwnd)
+        except ClipboardError:
+            pass
+
+    def save_screenshot_image(self):
+        image = self.screenshot_image
+        if image is None:
+            return
+        self.menu_open = True
+        try:
+            path = filedialog.asksaveasfilename(
+                parent=self.window,
+                title="保存截图译图",
+                defaultextension=".png",
+                initialfile="translation.png",
+                filetypes=[("PNG 图片", "*.png"), ("JPEG 图片", "*.jpg;*.jpeg"), ("所有文件", "*.*")],
+            )
+            if path:
+                image.save(path)
+        except OSError:
+            pass
+        finally:
+            self.window.after(80, self._clear_menu_open)
+
+    def _clear_menu_open(self):
+        self.menu_open = False
+
+    def open_screenshot_menu(self, event):
+        if not self.screenshot or (not self.answer and self.screenshot_image is None):
+            return
+        self.show_translated_screenshot(None)
+        self.screenshot_menu.delete(0, "end")
+        if self.answer:
+            self.screenshot_menu.add_command(label="复制译文", command=self.copy)
+        if self.screenshot_image is not None:
+            self.screenshot_menu.add_command(label="复制译图", command=self.copy_screenshot_image)
+            self.screenshot_menu.add_command(label="保存译图…", command=self.save_screenshot_image)
+        if self.original_photo is not None:
+            self.screenshot_menu.add_separator()
+            self.screenshot_menu.add_command(label="按住左键可对照原图", state="disabled")
+        self.menu_open = True
+        try:
+            self.screenshot_menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            self.screenshot_menu.grab_release()
+            self.window.after(80, self._clear_menu_open)
+        return "break"

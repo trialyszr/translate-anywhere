@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 import ctypes as C
 from ctypes import wintypes as W
+import io
 from time import monotonic, sleep
 
 import windows
@@ -20,6 +21,7 @@ _get = _declare(windows.user32, "GetClipboardData", W.HANDLE, W.UINT)
 _set = _declare(windows.user32, "SetClipboardData", W.HANDLE, W.UINT, W.HANDLE)
 _duplicate = _declare(_ole32, "OleDuplicateData", W.HANDLE, W.HANDLE, W.WORD, W.UINT)
 _size = _declare(windows.kernel32, "GlobalSize", C.c_size_t, W.HANDLE)
+_alloc = _declare(windows.kernel32, "GlobalAlloc", W.HANDLE, W.UINT, C.c_size_t)
 _lock = _declare(windows.kernel32, "GlobalLock", C.c_void_p, W.HANDLE)
 _unlock = _declare(windows.kernel32, "GlobalUnlock", W.BOOL, W.HANDLE)
 _free = _declare(windows.kernel32, "GlobalFree", W.HANDLE, W.HANDLE)
@@ -27,7 +29,9 @@ _delete_gdi = _declare(_gdi32, "DeleteObject", W.BOOL, W.HANDLE)
 _copy_metafile = _declare(_gdi32, "CopyEnhMetaFileW", W.HANDLE, W.HANDLE, W.LPCWSTR)
 _delete_metafile = _declare(_gdi32, "DeleteEnhMetaFile", W.BOOL, W.HANDLE)
 
+CF_DIB = 8
 UNICODE_TEXT = 13
+GMEM_MOVEABLE = 0x0002
 GDI_FORMATS = {2: 2, 9: 9, 0x82: 2}  # CF_BITMAP, CF_PALETTE, CF_DSPBITMAP
 ENHANCED_METAFILES = {14, 0x8E}
 UNSUPPORTED_FORMATS = {3, 15, 0x80, 0x83}  # Metafile, file drop, owner display, display metafile
@@ -171,3 +175,25 @@ def copy_selection(window, clipboard_window, still_active, limit, *, wait_for_re
         return "" if can_copy() and _sequence() == before and _owner() == old_owner else None
     finally:
         free_formats(formats)
+
+
+def copy_image(image, clipboard_window):
+    """Place a PIL Image onto the Windows clipboard as CF_DIB."""
+    buffer = io.BytesIO()
+    image.convert("RGB").save(buffer, format="BMP")
+    dib = buffer.getvalue()[14:]
+    handle = _alloc(GMEM_MOVEABLE, len(dib))
+    if not handle:
+        raise ClipboardError("无法分配剪贴板内存。")
+    pointer = _lock(handle)
+    if not pointer:
+        _free(handle)
+        raise ClipboardError("无法写入剪贴板图像。")
+    try:
+        C.memmove(pointer, dib, len(dib))
+    finally:
+        _unlock(handle)
+    with opened_clipboard(clipboard_window) as opened:
+        if not opened or not _empty() or not _set(CF_DIB, handle):
+            _free(handle)
+            raise ClipboardError("无法复制译图到剪贴板。")
