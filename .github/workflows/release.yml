@@ -1,0 +1,100 @@
+name: Build and Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Build version (e.g. 1.0.0)"
+        required: false
+        default: "1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-dev.txt
+
+      - name: Run unit tests
+        run: python -m pytest
+
+  release:
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+
+      - name: Install build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-dev.txt "pyinstaller>=6.10,<7"
+
+      - name: Ensure Inno Setup is available
+        shell: pwsh
+        run: |
+          $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+          if (-not $iscc -and -not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --no-progress -y
+          }
+
+      - name: Build Windows installer and portable archive
+        shell: pwsh
+        env:
+          BUILD_VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.version || '1.0.0' }}
+        run: python packaging/build.py --version "$env:BUILD_VERSION"
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: translate-anywhere-windows
+          path: dist/release/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Translate Anywhere ${{ github.ref_name }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          body: |
+            ## 下载说明 / Downloads (Windows 10/11 x64)
+
+            - **安装版（推荐）**：`Translate-Anywhere-Setup-${{ github.ref_name }}.exe` — 图形化安装向导，默认安装到当前用户目录（无需管理员权限），支持创建桌面快捷方式与开机自启。
+            - **绿色便携版**：`Translate-Anywhere-Portable-${{ github.ref_name }}.zip` — 解压后直接运行 `Translate Anywhere.exe`。
+            - **校验文件**：`SHA256SUMS.txt`
+
+            > 首次使用离线词典时，可在「设置 → 触发方式」中一键下载 ECDICT 词典（保存在程序目录的 `Localdict/stardict.db`）。
+          files: |
+            dist/release/Translate-Anywhere-Setup-*.exe
+            dist/release/Translate-Anywhere-Portable-*.zip
+            dist/release/SHA256SUMS.txt

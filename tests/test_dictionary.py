@@ -85,9 +85,14 @@ def test_supports_target(target, expected):
     assert supports_target(target) is expected
 
 
-def test_default_dict_path_is_in_project_directory():
+def test_default_dict_path_is_in_project_directory(monkeypatch, tmp_path):
     expected = dict_mod.Path(dict_mod.__file__).resolve().parent / "Localdict" / "stardict.db"
     assert dict_mod.DEFAULT_DICT_PATH == expected
+
+    fake_exe = tmp_path / "Translate Anywhere" / "Translate Anywhere.exe"
+    monkeypatch.setattr(dict_mod.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(dict_mod.sys, "executable", str(fake_exe))
+    assert dict_mod.default_dict_dir() == fake_exe.resolve().parent / "Localdict"
 
 
 @pytest.mark.parametrize(("text", "expected"), [

@@ -3,6 +3,7 @@
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 import queue
+import sys
 import threading
 from time import monotonic
 import tkinter as tk
@@ -814,7 +815,26 @@ class App:
             windows.destroy_window(self.settings_owner)
 
 
+def smoke_test():
+    """Verify core runtime modules load cleanly inside a packaged executable."""
+    from dictionary import resolve_dict_path
+
+    Settings().validate()
+    resolve_dict_path()
+    try:
+        ocr_languages()
+    except OSError:
+        pass
+
+
 def main():
+    if "--smoke-test" in sys.argv[1:]:
+        try:
+            smoke_test()
+        except BaseException as error:
+            sys.stderr.write(f"Smoke test failed: {error}\n")
+            raise SystemExit(1) from None
+        return
     instance = windows.AppInstance()
     try:
         if instance.already_running:

@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import sys
 import tempfile
 from threading import Lock
 from time import monotonic
@@ -13,7 +14,12 @@ import urllib.parse
 import urllib.request
 import zipfile
 
-DEFAULT_DICT_DIR = Path(__file__).resolve().parent / "Localdict"
+def default_dict_dir():
+    base = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
+    return base / "Localdict"
+
+
+DEFAULT_DICT_DIR = default_dict_dir()
 DEFAULT_DICT_PATH = DEFAULT_DICT_DIR / "stardict.db"
 ECDICT_DOWNLOAD_URL = "https://github.com/skywind3000/ECDICT/releases/download/1.0.28/ecdict-sqlite-28.zip"
 MAX_ZIP_BYTES = 512 * 1024 * 1024

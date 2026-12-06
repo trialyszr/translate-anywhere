@@ -4,3 +4,5 @@ __pycache__/
 .venv-wsl/
 .pytest_cache/
 Localdict/
+build/
+dist/

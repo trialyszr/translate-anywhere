@@ -1,6 +1,11 @@
 # Translate Anywhere
 
-Windows 10/11 桌面取词、选中文本和截图翻译。双击 [start.bat](start.bat) 启动。首次启动需要 Python 3.10 或更新版本，并会在项目目录创建虚拟环境、从 PyPI 安装依赖。
+Windows 10/11 桌面取词、选中文本和截图翻译。
+
+## 安装与启动
+
+- **安装包 / 便携版（推荐）**：前往 [GitHub Releases](https://github.com/trialyszr/translate-anywhere/releases) 下载 `Translate-Anywhere-Setup-*.exe` 安装，或下载 `Translate-Anywhere-Portable-*.zip` 解压后直接运行 `Translate Anywhere.exe`（无需预先安装 Python）。
+- **源码运行**：双击 [start.bat](start.bat) 启动。首次启动需要 Python 3.10 或更新版本，并会在项目目录创建虚拟环境、从 PyPI 安装依赖。
 
 首次启动时，在「翻译 API」中填写 **API 地址、模型、目标语言**，点击「测试连接」，然后保存。关闭设置窗口后，程序会继续在 Windows 托盘运行，取词、选中文本翻译和快捷键仍可使用。
 
@@ -51,3 +56,13 @@ python3 -m venv .venv-wsl          # 系统没有 ensurepip 时，加 --without-
 ```
 
 Windows 上可以直接复用启动器创建的环境：`.venv\Scripts\python -m pip install -r requirements-dev.txt`，然后运行 `.venv\Scripts\python -m pytest`。
+
+### 本地打包与自动发布
+
+在 Windows 上安装 `pyinstaller` 与 [Inno Setup 6](https://jrsoftware.org/isinfo.php) 后，可直接运行：
+
+```powershell
+python packaging/build.py --version 1.0.0
+```
+
+产物会输出到 `dist/release/`（包含安装包 `Setup.exe`、绿色版 `Portable.zip` 和 `SHA256SUMS.txt`）。推送 `v*` 标签（如 `v1.0.0`）时，[release.yml](.github/workflows/release.yml) 也会在 GitHub Actions 的 Windows 环境中自动跑测试、构建并发布到 GitHub Releases。
